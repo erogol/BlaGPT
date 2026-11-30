@@ -269,6 +269,14 @@ class GPTConfig(Coqpit):
     loom_lr: float = 1e-3
     loom_wd: float = 0.1
 
+    # F113: Depth-uP (Yang et al., 2023, arXiv:2310.02244).
+    # Scales each residual branch by depth_mup_alpha / sqrt(n_layer) and (when
+    # depth_mup_scale_lr=True) hidden 2D matrix LRs by 1 / sqrt(n_layer).
+    # Default off (bit-identical).
+    use_depth_mup: bool = False
+    depth_mup_alpha: float = 1.0
+    depth_mup_scale_lr: bool = True
+
     # This is dumb and needs to change 🧑‍🔬
     def is_kda_layer(self, layer_idx: int) -> bool:
         return (layer_idx + 1) % self.kda_interleave_ratio != 0
@@ -547,6 +555,13 @@ class Block(nn.Module):
         self.res_w1 = nn.Parameter(torch.ones(1)) if config.use_res_weights else None
         self.res_w2 = nn.Parameter(torch.ones(1)) if config.use_res_weights else None
 
+        # F113: Depth-uP branch multiplier alpha / sqrt(L); None when disabled (zero overhead).
+        self.depth_mup_scale = (
+            float(config.depth_mup_alpha) / math.sqrt(config.n_layer)
+            if getattr(config, "use_depth_mup", False)
+            else None
+        )
+
     def _process_branch(self, x, ln_pre, branch_fn, ln_post=None, res_weight=None, **kwargs):
         # Process input through branch (attention or MLP)
         branch_out = branch_fn(ln_pre(x), **kwargs)
@@ -554,6 +569,10 @@ class Block(nn.Module):
         # Apply optional post-normalization
         if ln_post is not None:
             branch_out = ln_post(branch_out)
+
+        # F113: Depth-uP residual branch scaling
+        if self.depth_mup_scale is not None:
+            branch_out = branch_out * self.depth_mup_scale
 
         # Apply optional residual weight
         if res_weight is not None:
@@ -975,8 +994,13 @@ class GPT(nn.Module):
                     torch.nn.init.zeros_(p)
                 else:
                     hyper_scale = math.sqrt(config.hyper_num_streams) if config.use_hyper_connections else 1.0
+                    depth_init_scale = (
+                        1.0
+                        if getattr(config, "use_depth_mup", False)
+                        else (1.0 / math.sqrt(2 * config.n_layer))
+                    )
                     torch.nn.init.normal_(
-                        p, mean=0.0, std=(0.02 / math.sqrt(2 * config.n_layer)) * hyper_scale
+                        p, mean=0.0, std=(0.02 * depth_init_scale) * hyper_scale
                     )
         if _mbt_k > 0:
             # Paper App. A.8: output-layer init 0.02/sqrt(2L), after the global init.
@@ -1545,18 +1569,41 @@ class GPT(nn.Module):
         param_dict = {pn: p for pn, p in param_dict.items() if p.requires_grad}
         # create optim groups. Any parameters that is 2D will be weight decayed, otherwise no.
         # i.e. all weight tensors in matmuls + embeddings decay, all biases and layernorms don't.
-        decay_params = [
-            p for n, p in param_dict.items()
-            if p.dim() >= 2 and not getattr(p, "_no_weight_decay", False)
-        ]
-        nodecay_params = [
-            p for n, p in param_dict.items()
-            if p.dim() < 2 or getattr(p, "_no_weight_decay", False)
-        ]
-        optim_groups = [
-            {"params": decay_params, "weight_decay": weight_decay},
-            {"params": nodecay_params, "weight_decay": 0.0},
-        ]
+        if getattr(self.config, "use_depth_mup", False) and getattr(self.config, "depth_mup_scale_lr", True):
+            depth_lr_scale = 1.0 / math.sqrt(self.config.n_layer)
+            def _is_hidden(name: str) -> bool:
+                return name.removeprefix("_orig_mod.").startswith("transformer.h.")
+            hidden_decay_params = [
+                p for n, p in param_dict.items()
+                if p.dim() >= 2 and not getattr(p, "_no_weight_decay", False) and _is_hidden(n)
+            ]
+            other_decay_params = [
+                p for n, p in param_dict.items()
+                if p.dim() >= 2 and not getattr(p, "_no_weight_decay", False) and not _is_hidden(n)
+            ]
+            nodecay_params = [
+                p for n, p in param_dict.items()
+                if p.dim() < 2 or getattr(p, "_no_weight_decay", False)
+            ]
+            decay_params = hidden_decay_params + other_decay_params
+            optim_groups = [
+                {"params": other_decay_params, "weight_decay": weight_decay, "lr": learning_rate},
+                {"params": hidden_decay_params, "weight_decay": weight_decay, "lr": learning_rate * depth_lr_scale},
+                {"params": nodecay_params, "weight_decay": 0.0, "lr": learning_rate},
+            ]
+        else:
+            decay_params = [
+                p for n, p in param_dict.items()
+                if p.dim() >= 2 and not getattr(p, "_no_weight_decay", False)
+            ]
+            nodecay_params = [
+                p for n, p in param_dict.items()
+                if p.dim() < 2 or getattr(p, "_no_weight_decay", False)
+            ]
+            optim_groups = [
+                {"params": decay_params, "weight_decay": weight_decay},
+                {"params": nodecay_params, "weight_decay": 0.0},
+            ]
         num_decay_params = sum(p.numel() for p in decay_params)
         num_nodecay_params = sum(p.numel() for p in nodecay_params)
         print(

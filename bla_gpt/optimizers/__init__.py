@@ -1,4 +1,5 @@
 import importlib
+import math
 from typing import List
 
 import torch
@@ -282,6 +283,31 @@ def get_optimizer(
             ids = {id(p) for g in extra_adamw_groups for p in g["params"]}
             aurora_params = [p for p in aurora_params if id(p) not in ids]
             adamw_params = [p for p in adamw_params if id(p) not in ids]
+        # F113: Depth-uP (Yang et al., 2023, arXiv:2310.02244) scales hidden
+        # 2D matrix learning rates by 1 / sqrt(n_layer); embeddings, lm_head,
+        # 1D params, and routing params (attn_res, engram, lattice) keep O(1) LR.
+        cfg = getattr(model, "config", None)
+        use_depth_mup = bool(getattr(cfg, "use_depth_mup", False))
+        scale_lr = bool(getattr(cfg, "depth_mup_scale_lr", True))
+        hidden_aurora_params = []
+        depth_lr_scale = 1.0
+        if use_depth_mup:
+            if scale_lr:
+                depth_lr_scale = 1.0 / math.sqrt(cfg.n_layer)
+                hidden_ids = {
+                    id(p)
+                    for name, p in model.named_parameters()
+                    if name.removeprefix("_orig_mod.").startswith("transformer.h.") and p.ndim >= 2
+                }
+                hidden_aurora_params = [p for p in aurora_params if id(p) in hidden_ids]
+                aurora_params = [p for p in aurora_params if id(p) not in hidden_ids]
+            print(
+                f"[depth_mup] n_layer={cfg.n_layer} alpha={cfg.depth_mup_alpha} "
+                f"branch_scale={cfg.depth_mup_alpha / math.sqrt(cfg.n_layer):.6f} "
+                f"scale_lr={scale_lr} base_lr={lr} hidden_lr={lr * depth_lr_scale:.6f} "
+                f"hidden_2d={len(hidden_aurora_params)} non_hidden_2d={len(aurora_params)} "
+                f"adamw={len(adamw_params)}"
+            )
         opt = optimizer(
             lr=lr,
             aurora_params=aurora_params,
@@ -290,6 +316,12 @@ def get_optimizer(
             sgd_m_lr=lm_head_sgd_lr,
             **optimizer_params
         )
+        if hidden_aurora_params:
+            opt.add_param_group(
+                dict(params=hidden_aurora_params, lr=lr * depth_lr_scale, depth_mup_hidden=True)
+            )
+            for p in hidden_aurora_params:
+                opt.state[p]["use_aurora"] = True
         for g in extra_adamw_groups:
             opt.add_param_group(g)  # missing keys come from Aurora defaults
             for p in g["params"]:
