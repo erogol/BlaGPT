@@ -112,6 +112,11 @@ class BestConfig(GPTConfig):
     use_unet_skips: bool = True
     unet_skip_init: float = 0.25
 
+    # Depth-uP residual branch scaling (F113A, arXiv:2310.02244)
+    use_depth_mup: bool = True
+    depth_mup_alpha: float = 1.0
+    depth_mup_scale_lr: bool = False
+
     # PolyNorm
     polycom_order: int = 3
 

@@ -7,10 +7,10 @@ Each new idea goes on top of the best config. It stays only if the final val los
 
 | Item | Value |
 |---|---|
-| **Val loss** | **3.1076** (5100 steps, 8x H200; seed 2: 3.1114, mean 3.1095) |
+| **Val loss** | **3.1010** (5100 steps, 8x H200; seed 2: 3.1045, mean 3.10275) |
 | **Model** | 10 layers, d=768, 404.65M params (193M of them in the Engram table) |
-| **Main parts** | 3-way AttnRes (Q/K/V) · Latent Lattice · RoPE + RoVE + HiSA · Aurora optimizer · Engram (vocab ×5) |
-| **Speed** | 722 ms/step, peak 64,660 MiB per GPU |
+| **Main parts** | Depth-μP Branch Scaling (`1/√L`) · 3-way AttnRes (Q/K/V) · Latent Lattice · RoPE + RoVE + HiSA · Aurora optimizer · Engram (vocab ×5) |
+| **Speed** | 701 ms/step, peak 70,560 MiB per GPU |
 | **Config** | [`best_model_config.py`](./bla_gpt/best_model_config.py) · [`ar/best_config.json`](./ar/best_config.json) |
 
 ```bash
@@ -65,8 +65,9 @@ Each row adds one change to the best model at that time. ✅ = kept, ❌ = disca
 | Token normalization for Engram<br><sub>[PR #375](https://github.com/KellerJordan/modded-nanogpt/pull/375) · [explanation](./techniques/engram.md)</sub> | ❌ | 3.1564 | -0.0039 | 59643 | 719.88 | tested on the Aurora base (3.1603), in parallel with Weight EMA + LR floor; tokens with the same first 2 bytes share one Engram entry; off by default |
 | RoPE + RoVE + Latent Lattice (F107b_e5)<br><sub>[RoPE](https://arxiv.org/abs/2104.09864) · [RoVE](https://arxiv.org/abs/2606.11275) · [Latent Lattice](https://arxiv.org/abs/2611.21608) · [explanation](./techniques/latent_lattice.md)</sub> | ✅ | **3.1153** | -0.0334 | 70569 | 732.44 | 404.64M params; RoPE + RoVE replace GRAPE-A; one recurrent latent (width 256) on layers 2-7 modulates q/k/v and the MLP (FiLM after the QK norm, Lattice params in AdamW lr 1e-3, vstream); weight EMA and LR floor removed; second seed: `3.1230` |
 | HiSA (F110A)<br><sub>[paper](https://arxiv.org/abs/2611.26363) · [code](https://github.com/ambroise-b/hisa)</sub> | ✅ | **3.1124** | -0.0029 | 60237 | 663.60 | drops RoPE pairs past 90° (Triton kernel); one seed; dense control `3.1147` (-0.0023, within seed noise) |
-| 3-way AttnRes (F111A)<br><sub>[paper](https://arxiv.org/abs/2502.06785) · [report](./ar/reports/F111_REPORT.md)</sub> | 👑 | **3.1076** | -0.0048 | 64660 | 722.12 | split Q/K/V depth routing (+15.4k params); second seed: `3.1114` (mean `3.1095`) |
+| 3-way AttnRes (F111A)<br><sub>[paper](https://arxiv.org/abs/2502.06785) · [report](./ar/reports/F111_REPORT.md)</sub> | ✅ | **3.1076** | -0.0048 | 64660 | 722.12 | split Q/K/V depth routing (+15.4k params); second seed: `3.1114` (mean `3.1095`) |
 | LoomFormer (F112A)<br><sub>[paper](https://arxiv.org/abs/2611.30634) · [code](https://github.com/Caiyun-AI/LoomFormer) · [report](./ar/reports/F112_REPORT.md)</sub> | ❌ | 3.1124 | +0.0048 | 60314 | 690.10 | dual-stream head-level rewiring (`use_loom=True`, 404.79M params); standalone run without Lattice, AttnRes, XSA/GOAT/Gated, RoVE, HiSA, U-Net, or VRes; faster and leaner than F111A |
+| Depth-μP Branch Scaling (F113A)<br><sub>[paper](https://arxiv.org/abs/2310.02244) · [report](./ar/reports/F113_REPORT.md)</sub> | 👑 | **3.1010** | -0.0066 | 70560 | 700.90 | `1/√L` residual branch scaling (`use_depth_mup=True, depth_mup_alpha=1.0, depth_mup_scale_lr=False`, +0 params); second seed: `3.1045` (-0.0069 vs F111A_s2; mean `3.10275`, -0.00675) |
 
 Early techniques with no recorded loss: [Multi-token prediction](https://arxiv.org/pdf/2404.19737) · [Weight tying](https://arxiv.org/abs/1608.05859v3) · [Grouped query attention](https://arxiv.org/pdf/2305.13245) · [Capping logits](https://arxiv.org/pdf/2408.00118) · [QKV bias](https://arxiv.org/abs/2407.10671) · [Zero-init projection layer](https://arxiv.org/abs/2407.10671) · [Post and pre-RMSNorm](https://arxiv.org/pdf/2408.00118).
 

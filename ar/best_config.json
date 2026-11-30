@@ -117,5 +117,8 @@
   "hisa": true,
   "hisa_angle_deg": 90.0,
   "attn_res_split_qkv": true,
-  "attn_res_split_qkv_triton": true
+  "attn_res_split_qkv_triton": true,
+  "use_depth_mup": true,
+  "depth_mup_alpha": 1.0,
+  "depth_mup_scale_lr": false
 }
