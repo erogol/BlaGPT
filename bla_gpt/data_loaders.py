@@ -10,12 +10,26 @@ Supports:
 import copy
 import glob
 import hashlib
+import json
+import math
 import os
 import queue
 import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
+
+
+def compute_bpb(loss_nats: float, total_tokens: int, total_utf8_bytes: int) -> float:
+    """Compute tokenizer-independent bits per byte (BPB) from mean token loss in nats.
+
+    Formula: BPB = loss_nats * total_tokens / (total_utf8_bytes * ln(2)).
+    """
+    if total_tokens <= 0:
+        raise ValueError(f"total_tokens must be positive, got {total_tokens}")
+    if total_utf8_bytes <= 0:
+        raise ValueError(f"total_utf8_bytes must be positive, got {total_utf8_bytes}")
+    return float(loss_nats) * float(total_tokens) / (float(total_utf8_bytes) * math.log(2.0))
 
 import numpy as np
 import torch
@@ -659,9 +673,9 @@ class HFStreamingDataLoader:
 class CachedHFValidationLoader:
     """Cached data loader for HuggingFace streaming validation datasets.
 
-    Caches tokenized validation data to disk on first run.
-    Subsequent validations load directly from cache, avoiding
-    redundant network fetches and tokenization.
+    Caches tokenized validation data (and UTF-8 byte count metadata for exact
+    bits-per-byte evaluation) to disk on first run. Subsequent validations load
+    directly from cache, avoiding redundant network fetches and tokenization.
     """
 
     def __init__(
@@ -674,6 +688,7 @@ class CachedHFValidationLoader:
         num_processes: int,
         tokenizer_backend: str = "tiktoken",
         tokenizer_name: str = "gpt2",
+        device: Optional[str] = None,
     ):
         self.config = config
         self.tokenizer = tokenizer
@@ -681,19 +696,26 @@ class CachedHFValidationLoader:
         self.seq_length = seq_length
         self.process_rank = process_rank
         self.num_processes = num_processes
+        self.tokenizer_backend = tokenizer_backend
+        self.tokenizer_name = tokenizer_name
+        self.device = device if device is not None else ("cuda" if torch.cuda.is_available() else "cpu")
 
-        # Generate cache key and path
+        # Generate cache key and paths
         self.cache_key = generate_cache_key(config, tokenizer_backend, tokenizer_name)
         cache_dir = config.cache_dir or "data/hf_cache"
         self.cache_path = os.path.join(cache_dir, f"hf_val_cache_{self.cache_key}.bin")
+        self.meta_path = f"{self.cache_path}.meta.json"
 
-        # Token storage
+        # Token & byte storage
         self._tokens: Optional[np.ndarray] = None
         self._current_position = 0
         self.ntok_total = 0
+        self.total_utf8_bytes: Optional[int] = None
+        self.num_docs: int = 0
 
         # Load or create cache
         self._init_cache()
+        self.reset()
 
     def _init_cache(self):
         """Initialize cache: load existing or create new."""
@@ -703,10 +725,18 @@ class CachedHFValidationLoader:
             self._create_cache()
 
     def _load_from_cache(self):
-        """Load cached tokens from disk."""
+        """Load cached tokens and optional BPB byte-count metadata from disk."""
         self._tokens = DataShard.load_data_shard(self.cache_path)
         self.ntok_total = len(self._tokens)
-        print_rank0(f"Loaded {self.ntok_total:,} validation tokens from cache: {self.cache_path}")
+        if os.path.exists(self.meta_path):
+            with open(self.meta_path, "r", encoding="utf-8") as f:
+                meta = json.load(f)
+            self.total_utf8_bytes = meta.get("total_utf8_bytes")
+            self.num_docs = int(meta.get("num_docs", 0))
+        print_rank0(
+            f"Loaded {self.ntok_total:,} validation tokens "
+            f"({self.total_utf8_bytes or 0:,} UTF-8 bytes) from cache: {self.cache_path}"
+        )
 
     def _create_cache(self):
         """Create cache by tokenizing validation data."""
@@ -724,7 +754,7 @@ class CachedHFValidationLoader:
             self._load_from_cache()
 
     def _fetch_and_cache_tokens(self):
-        """Fetch all validation samples, tokenize, and write to cache."""
+        """Fetch all validation samples, tokenize, count UTF-8 bytes, and write to cache."""
         from datasets import load_dataset
 
         # Load dataset (streaming)
@@ -739,8 +769,9 @@ class CachedHFValidationLoader:
         if self.config.take_samples is not None:
             dataset = dataset.take(self.config.take_samples)
 
-        # Tokenize all samples
+        # Tokenize all samples and track exact UTF-8 bytes
         all_tokens: List[int] = []
+        total_utf8_bytes = 0
         eos_id = self.tokenizer.eos_token_id
         sample_count = 0
 
@@ -749,25 +780,34 @@ class CachedHFValidationLoader:
             if not text:
                 continue
 
+            total_utf8_bytes += len(text.encode("utf-8"))
             tokens = self.tokenizer.encode(text)
             tokens.append(eos_id)
             all_tokens.extend(tokens)
             sample_count += 1
 
             if sample_count % 100 == 0:
-                print_rank0(f"  Tokenized {sample_count} samples, {len(all_tokens):,} tokens...")
+                print_rank0(
+                    f"  Tokenized {sample_count} samples, {len(all_tokens):,} tokens, "
+                    f"{total_utf8_bytes:,} UTF-8 bytes..."
+                )
 
-        print_rank0(f"  Completed: {sample_count} samples, {len(all_tokens):,} tokens")
+        print_rank0(
+            f"  Completed: {sample_count} samples, {len(all_tokens):,} tokens, "
+            f"{total_utf8_bytes:,} UTF-8 bytes"
+        )
 
         # Convert to numpy array
         self._tokens = np.array(all_tokens, dtype=np.uint16)
         self.ntok_total = len(self._tokens)
+        self.total_utf8_bytes = total_utf8_bytes
+        self.num_docs = sample_count
 
-        # Write to cache file
+        # Write to cache files
         self._write_cache()
 
     def _write_cache(self):
-        """Write cached tokens to disk in DataShard format."""
+        """Write cached tokens in DataShard format and UTF-8 byte metadata sidecar."""
         cache_dir = os.path.dirname(self.cache_path)
         if cache_dir:
             os.makedirs(cache_dir, exist_ok=True)
@@ -782,7 +822,37 @@ class CachedHFValidationLoader:
             f.write(header.tobytes())
             f.write(self._tokens.tobytes())
 
+        meta = {
+            "total_tokens": int(self.ntok_total),
+            "total_utf8_bytes": int(self.total_utf8_bytes or 0),
+            "num_docs": int(self.num_docs),
+            "dataset_name": self.config.dataset_name,
+            "dataset_config": self.config.dataset_config,
+            "split": self.config.split,
+            "take_samples": self.config.take_samples,
+            "tokenizer_backend": self.tokenizer_backend,
+            "tokenizer_name": self.tokenizer_name,
+        }
+        with open(self.meta_path, "w", encoding="utf-8") as f:
+            json.dump(meta, f, indent=2)
+
         print_rank0(f"  Cache written to: {self.cache_path}")
+
+    def bpb_from_loss(self, loss_nats: float) -> Optional[float]:
+        """Convert mean token cross-entropy loss (nats) to bits per byte (BPB)."""
+        if not self.total_utf8_bytes or self.ntok_total <= 0:
+            return None
+        return compute_bpb(loss_nats, self.ntok_total, self.total_utf8_bytes)
+
+    def num_eval_steps(self, max_steps: Optional[int] = None) -> int:
+        """Return non-overlapping evaluation steps covering this cached slice."""
+        tokens_per_step = self.batch_size * self.seq_length * self.num_processes
+        if tokens_per_step <= 0:
+            return 1
+        available_steps = max(1, (self.ntok_total - 1) // tokens_per_step)
+        if max_steps is not None and max_steps > 0:
+            return min(available_steps, max_steps)
+        return available_steps
 
     def reset(self):
         """Reset the data loader to the beginning."""
@@ -807,4 +877,6 @@ class CachedHFValidationLoader:
         # Advance position (stride by all processes' worth)
         self._current_position += B * T * self.num_processes
 
-        return x.cuda(), y.cuda()
+        if self.device == "cuda":
+            return x.cuda(), y.cuda()
+        return x, y

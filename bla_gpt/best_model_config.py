@@ -1,4 +1,5 @@
 from dataclasses import dataclass, field
+from typing import Optional
 
 from coqpit import Coqpit
 
@@ -218,6 +219,16 @@ class Best1BConfig(BestConfig):
     # Tokenizer & streaming training defaults (50B tokens @ 1M tok/step)
     tokenizer_backend: str = "huggingface"
     tokenizer_name: str = "HuggingFaceTB/cosmo2-tokenizer"
+    hf_dataset: str = "commoncrawl/atlantic-cc-v1.0"
+    hf_dataset_config: Optional[str] = "default"
+    hf_val_samples: int = 2000
+    hf_cache_val_tokens: bool = True
+    hf_val_name: str = "atlantic_cc"
+    hf_val2_dataset: Optional[str] = "HuggingFaceFW/fineweb"
+    hf_val2_dataset_config: Optional[str] = "sample-10BT"
+    hf_val2_split: str = "train"
+    hf_val2_samples: int = 2000
+    hf_val2_name: str = "fineweb"
     sequence_length: int = 2048
     batch_size: int = 512  # 512 * 2048 = 1,048,576 tokens/step
     num_iterations: int = 47684  # ~50B tokens

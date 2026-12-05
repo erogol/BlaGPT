@@ -227,6 +227,34 @@ class Hyperparameters(Coqpit):
         default=None,
         metadata={"help": "Directory for validation token cache (default: data/hf_cache)"}
     )
+    hf_val_name: str = field(
+        default="val",
+        metadata={"help": "Display name for primary HF validation set in logs"}
+    )
+    hf_val2_dataset: Optional[str] = field(
+        default=None,
+        metadata={"help": "Optional secondary HF validation dataset name (e.g. 'HuggingFaceFW/fineweb')"}
+    )
+    hf_val2_dataset_config: Optional[str] = field(
+        default=None,
+        metadata={"help": "Secondary HF validation dataset config/subset name"}
+    )
+    hf_val2_split: str = field(
+        default="train",
+        metadata={"help": "Secondary HF validation split name"}
+    )
+    hf_val2_text_column: str = field(
+        default="text",
+        metadata={"help": "Text column name for secondary HF validation dataset"}
+    )
+    hf_val2_samples: int = field(
+        default=2000,
+        metadata={"help": "Number of samples to cache for secondary HF validation dataset"}
+    )
+    hf_val2_name: str = field(
+        default="fineweb",
+        metadata={"help": "Display name for secondary HF validation set in logs"}
+    )
     hf_prefetch_batches: int = field(
         default=4,
         metadata={"help": "Number of batches to prefetch in a background thread for HF streaming (0 disables)"}
@@ -607,6 +635,36 @@ class Trainer:
                     self.rank,
                     self.world_size,
                 )
+
+            self.val_loaders: Dict[str, Any] = {self.args.hf_val_name: self.val_loader}
+
+            # Optional secondary validation dataset (e.g. FineWeb held-out text slice for dual BPB)
+            if self.args.hf_val2_dataset:
+                val2_config = HFDatasetConfig(
+                    dataset_name=self.args.hf_val2_dataset,
+                    dataset_config=self.args.hf_val2_dataset_config,
+                    split=self.args.hf_val2_split,
+                    text_column=self.args.hf_val2_text_column,
+                    shuffle_buffer_size=0,
+                    seed=self.args.seed,
+                    take_samples=self.args.hf_val2_samples,
+                    cache_tokens=True,
+                    cache_dir=self.args.hf_val_cache_dir,
+                    prefetch_batches=0,
+                    max_retries=self.args.hf_max_retries,
+                    retry_base_delay=self.args.hf_retry_base_delay,
+                    retry_max_delay=self.args.hf_retry_max_delay,
+                )
+                self.val_loaders[self.args.hf_val2_name] = CachedHFValidationLoader(
+                    val2_config,
+                    self.tokenizer,
+                    self.args.device_batch_size,
+                    self.args.sequence_length,
+                    self.rank,
+                    self.world_size,
+                    self.args.tokenizer_backend,
+                    self.args.tokenizer_name,
+                )
         except Exception as e:
             if self.is_master:
                 print_rank0(f"Error setting up HF streaming loaders: {e}")
@@ -775,24 +833,49 @@ class Trainer:
             print_rank0(f"  Vocab size: {getattr(self.model_config, 'vocab_size', 'Unknown')}")
         print_rank0("=" * 100)
 
-    def validate(self) -> float:
-        """Run validation loop and return validation loss."""
+    def _validate_one(self, loader) -> Dict[str, Optional[float]]:
+        """Run validation on a single loader and return {'loss', 'bpb', 'steps'}."""
         self.model.eval()
-        self.val_loader.reset()
-        val_loss = 0.0
+        loader.reset()
+        val_steps = (
+            loader.num_eval_steps(self.val_steps)
+            if hasattr(loader, "num_eval_steps")
+            else self.val_steps
+        )
+        val_loss = torch.zeros((), device=self.device if torch.cuda.is_available() else "cpu")
 
         with torch.no_grad():
-            for _ in range(self.val_steps):
-                x_val, y_val = self.val_loader.next_batch()
+            for _ in range(val_steps):
+                x_val, y_val = loader.next_batch()
                 with self.ctx:
                     _, loss = self.model(x_val, y_val)
 
                     if isinstance(loss, dict):
                         loss = loss["total"]
-                    val_loss += loss.detach()
+                    val_loss = val_loss + loss.detach()
 
-        dist.all_reduce(val_loss, op=dist.ReduceOp.AVG)
-        return val_loss / self.val_steps
+        if dist.is_initialized():
+            dist.all_reduce(val_loss, op=dist.ReduceOp.AVG)
+        mean_loss = float((val_loss / val_steps).item())
+        bpb = loader.bpb_from_loss(mean_loss) if hasattr(loader, "bpb_from_loss") else None
+        return {"loss": mean_loss, "bpb": bpb, "steps": val_steps}
+
+    def validate_all(self) -> Dict[str, Dict[str, Optional[float]]]:
+        """Run validation on all configured validation loaders (dual BPB validation)."""
+        loaders = getattr(self, "val_loaders", None)
+        if not loaders:
+            loaders = {"val": self.val_loader}
+        results: Dict[str, Dict[str, Optional[float]]] = {}
+        for name, loader in loaders.items():
+            results[name] = self._validate_one(loader)
+        self._last_val_metrics = results
+        return results
+
+    def validate(self) -> float:
+        """Run validation loop and return primary validation loss."""
+        results = self.validate_all()
+        primary = next(iter(results.values()))
+        return float(primary["loss"])
 
     def save_checkpoint(
         self,
@@ -1116,8 +1199,14 @@ class Trainer:
     def _log_validation_results(
         self, step: int, val_loss: float, training_time_ms: float, timed_steps: float
     ):
-        """Log validation results."""
+        """Log validation results (including dual validation losses and BPB when available)."""
         log_msg = f"step:{step}/{self.args.num_iterations} val_loss:{val_loss:.4f} "
+        val_metrics = getattr(self, "_last_val_metrics", None)
+        if val_metrics:
+            for name, m in val_metrics.items():
+                log_msg += f"val_{name}_loss:{m['loss']:.4f} "
+                if m.get("bpb") is not None:
+                    log_msg += f"val_{name}_bpb:{m['bpb']:.4f} "
         log_msg += f"train_time:{training_time_ms:.0f}ms step_avg:{training_time_ms/timed_steps:.2f}ms"
         print_rank0(log_msg)
         with open(self.logfile, "a") as f:
