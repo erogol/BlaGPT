@@ -364,9 +364,12 @@ class Attention(nn.Module):
         if self.hisa:
             if not (config.pos_encoding == "rotary" and getattr(config, "rope_variant", "standard") == "standard"):
                 raise ValueError("hisa=True requires pos_encoding='rotary', rope_variant='standard'")
-            L = hisa_thresholds(config.rope_theta, self.head_dim, getattr(config, "hisa_angle_deg", 90.0))
-            self.register_buffer("hisa_L", L, persistent=False)
+            with torch.device("cpu"):
+                L = hisa_thresholds(config.rope_theta, self.head_dim, getattr(config, "hisa_angle_deg", 90.0))
             self.hisa_Lmax = int(L.max())
+            if torch.empty(0).device.type == "meta":
+                L = L.to("meta")
+            self.register_buffer("hisa_L", L, persistent=False)
 
         # Regularization
         self.attn_dropout = nn.Dropout(config.dropout)

@@ -17,7 +17,7 @@ from coqpit import Coqpit
 from torch.amp.autocast_mode import autocast
 from torch.nn.parallel import DistributedDataParallel as DDP
 from utils import get_model
-from optimizers import get_optimizer
+from optimizers import describe_update_paths, get_optimizer
 from data_loaders import (
     DataShard,
     ByteDataShard,
@@ -27,11 +27,123 @@ from data_loaders import (
     CachedHFValidationLoader,
     print_rank0,
 )
-from tokenizers_config import TokenizerWrapper
+from tokenizers_config import TokenizerConfig, TokenizerWrapper
 
 # Set environment variables
+os.environ["TORCH_NCCL_ASYNC_ERROR_HANDLING"] = "1"
 os.environ["NCCL_ASYNC_ERROR_HANDLING"] = "1"
 os.environ["NCCL_TIMEOUT"] = "1800"
+torch.set_float32_matmul_precision("high")
+
+
+def set_seed(seed: int) -> None:
+    """Seed Python, NumPy, and PyTorch RNGs deterministically."""
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+
+def _apply_json_overrides(args: "Hyperparameters", config_path: str) -> None:
+    """Apply Hyperparameters-matching keys from a JSON config file to args."""
+    with open(config_path) as f:
+        overrides = json.load(f)
+    for key, value in overrides.items():
+        if hasattr(args, key):
+            setattr(args, key, value)
+
+
+def parse_context_schedule(
+    schedule: Optional[Union[str, List[Tuple[int, int]]]]
+) -> List[Tuple[int, int]]:
+    """Parse a context schedule like '0:512,2000:2048,40531:4096' into sorted (step, seq_len) pairs."""
+    if not schedule:
+        return []
+    if isinstance(schedule, str):
+        stages: List[Tuple[int, int]] = []
+        for raw in schedule.split(","):
+            raw = raw.strip()
+            if not raw:
+                continue
+            step_str, len_str = raw.split(":", 1)
+            step = int(step_str.strip())
+            seq_len = int(len_str.strip())
+            if step < 0 or seq_len <= 0:
+                raise ValueError(f"Invalid context_schedule stage: {raw!r}")
+            stages.append((step, seq_len))
+    else:
+        stages = [(int(s), int(l)) for s, l in schedule]
+        for step, seq_len in stages:
+            if step < 0 or seq_len <= 0:
+                raise ValueError(f"Invalid context_schedule stage: {(step, seq_len)!r}")
+    stages.sort(key=lambda item: item[0])
+    return stages
+
+
+def resolve_context_length(
+    step: int,
+    default_seq_len: int,
+    schedule: List[Tuple[int, int]],
+    seq_curriculum_steps: int = 0,
+    seq_curriculum_len: Optional[int] = None,
+) -> Tuple[int, bool]:
+    """Return (active_seq_len, is_prefix_slice) for a training step.
+
+    When a multi-stage context_schedule is configured, returns the active stage's
+    sequence length with is_prefix_slice=False (loader updates seq_len and keeps
+    global tokens/step constant). Otherwise falls back to train.py's 2-stage
+    seq_curriculum prefix slicing when seq_curriculum_steps > 0.
+    """
+    if schedule:
+        active = default_seq_len
+        for start_step, length in schedule:
+            if step >= start_step:
+                active = length
+            else:
+                break
+        return active, False
+    if seq_curriculum_steps > 0 and step < seq_curriculum_steps:
+        return int(seq_curriculum_len or default_seq_len), True
+    return default_seq_len, False
+
+
+def compute_step_batch_config(
+    target_tokens_per_step: int,
+    active_seq_len: int,
+    max_device_batch_size: int,
+    world_size: int,
+) -> Tuple[int, int]:
+    """Compute (device_batch_size, grad_accum_steps) keeping global tokens/step constant."""
+    denom = world_size * active_seq_len
+    if target_tokens_per_step % denom != 0:
+        raise ValueError(
+            f"target_tokens_per_step ({target_tokens_per_step}) must be divisible by "
+            f"world_size * active_seq_len ({world_size} * {active_seq_len} = {denom})"
+        )
+    total_seqs_per_rank = target_tokens_per_step // denom
+    dev_bs = min(max_device_batch_size, total_seqs_per_rank)
+    while dev_bs > 1 and total_seqs_per_rank % dev_bs != 0:
+        dev_bs -= 1
+    grad_accum = total_seqs_per_rank // dev_bs
+    return dev_bs, grad_accum
+
+
+def compute_wsd_lr_multiplier(
+    it: int,
+    num_iterations: int,
+    warmup_iters: int,
+    warmdown_iters: int,
+    final_lr_frac: float = 0.0,
+) -> float:
+    """Warmup-Stable-Decay (WSD) LR multiplier matching train.py."""
+    if warmup_iters > 0 and it < warmup_iters:
+        return (it + 1) / warmup_iters
+    decay_start = num_iterations - warmdown_iters
+    if warmdown_iters <= 0 or it < decay_start:
+        return 1.0
+    decay_ratio = max(0.0, (num_iterations - it) / warmdown_iters)
+    return final_lr_frac + (1.0 - final_lr_frac) * decay_ratio
 
 
 @dataclass
@@ -152,6 +264,22 @@ class Hyperparameters(Coqpit):
         default=2000,
         metadata={"help": "Number of warmdown iterations"}
     )
+    final_lr_frac: float = field(
+        default=0.0,
+        metadata={"help": "Warmdown floor as a fraction of peak learning rate"}
+    )
+    seed: int = field(
+        default=42,
+        metadata={"help": "Random seed for deterministic initialization"}
+    )
+    context_schedule: Optional[str] = field(
+        default=None,
+        metadata={"help": "Multi-stage context schedule, e.g. '0:512,2000:2048,40531:4096'"}
+    )
+    ema_last_steps: int = field(
+        default=0,
+        metadata={"help": "Trailing weight EMA window in steps (0 = disabled)"}
+    )
     weight_decay: float = field(
         default=0,
         metadata={"help": "Weight decay coefficient"}
@@ -265,6 +393,10 @@ class Trainer:
                     overridden_params.append((key, old_value, value))
                 setattr(self.args, key, value)
 
+        # Apply explicit JSON config overrides for Hyperparameters keys (parity with train.py)
+        if config_path:
+            _apply_json_overrides(self.args, config_path)
+
         # Log overridden parameters (only on master process)
         if overridden_params and self.is_master:
             print_rank0("Hyperparameters overridden by model config:")
@@ -281,6 +413,8 @@ class Trainer:
             elif hasattr(self.model_config, 'vocab_size'):
                 print_rank0(f"✓ Vocab size validation passed: {self.model_config.vocab_size} (suitable for byte-level training)")
 
+        # Seed deterministically on all ranks before model init (parity with train.py)
+        set_seed(self.args.seed)
         self.model = model_cls(self.model_config).cuda()
 
         if self.args.compile_model:
@@ -289,7 +423,11 @@ class Trainer:
             print_rank0("✓ Model compilation passed")
 
         self.model = DDP(
-            self.model, device_ids=[self.local_rank], find_unused_parameters=False
+            self.model,
+            device_ids=[self.local_rank],
+            find_unused_parameters=True,
+            broadcast_buffers=False,
+            gradient_as_bucket_view=True,
         )
         self.raw_model = self.model.module
         self.ctx = autocast(
@@ -310,15 +448,16 @@ class Trainer:
         )
 
     def get_lr_schedule(self):
-        """Create learning rate schedule function."""
+        """Create WSD learning rate schedule function (parity with train.py)."""
 
         def schedule(it):
-            if it < self.args.warmup_iters:
-                return (it + 1) / self.args.warmup_iters
-            elif it < self.args.num_iterations - self.args.warmdown_iters:
-                return 1.0
-            else:
-                return (self.args.num_iterations - it) / self.args.warmdown_iters
+            return compute_wsd_lr_multiplier(
+                it=it,
+                num_iterations=self.args.num_iterations,
+                warmup_iters=self.args.warmup_iters,
+                warmdown_iters=self.args.warmdown_iters,
+                final_lr_frac=self.args.final_lr_frac,
+            )
 
         return schedule
 
@@ -334,6 +473,9 @@ class Trainer:
         self.train_accumulation_steps = self.args.batch_size // (
             self.args.device_batch_size * self.world_size
         )
+        self.target_tokens_per_step = self.args.batch_size * self.args.sequence_length
+        self.context_schedule = parse_context_schedule(self.args.context_schedule)
+        self._active_seq_length = self.args.sequence_length
 
         self.val_steps = self.args.val_tokens // (
             self.args.device_batch_size * self.args.sequence_length * self.world_size
@@ -343,6 +485,8 @@ class Trainer:
             print_rank0(f"Data loader setup complete:")
             print_rank0(f"  Training accumulation steps: {self.train_accumulation_steps}")
             print_rank0(f"  Validation steps: {self.val_steps}")
+            if self.context_schedule:
+                print_rank0(f"  Context schedule: {self.context_schedule}")
 
     def _setup_hf_streaming_loaders(self):
         """Set up HuggingFace streaming data loaders."""
@@ -354,8 +498,10 @@ class Trainer:
 
         # Initialize tokenizer
         self.tokenizer = TokenizerWrapper(
-            backend=self.args.tokenizer_backend,
-            name=self.args.tokenizer_name,
+            TokenizerConfig(
+                backend=self.args.tokenizer_backend,
+                name=self.args.tokenizer_name,
+            )
         )
 
         if self.is_master:
@@ -736,16 +882,77 @@ class Trainer:
 
         return step
 
+    def _apply_context_schedule_for_step(self, step: int) -> Tuple[int, bool, bool]:
+        """Apply context_schedule / seq_curriculum for the given step.
+
+        Returns (active_seq_len, is_prefix_slice, loader_reconfigured).
+        """
+        curriculum_steps = getattr(self.model_config, "seq_curriculum_steps", 0)
+        curriculum_len = getattr(self.model_config, "seq_curriculum_len", self.args.sequence_length)
+        active_seq_len, is_prefix_slice = resolve_context_length(
+            step=step,
+            default_seq_len=self.args.sequence_length,
+            schedule=getattr(self, "context_schedule", []),
+            seq_curriculum_steps=curriculum_steps,
+            seq_curriculum_len=curriculum_len,
+        )
+        loader_reconfigured = False
+        if not is_prefix_slice and active_seq_len != getattr(self, "_active_seq_length", self.args.sequence_length):
+            new_dev_bs, new_accum = compute_step_batch_config(
+                target_tokens_per_step=self.target_tokens_per_step,
+                active_seq_len=active_seq_len,
+                max_device_batch_size=self.args.device_batch_size,
+                world_size=self.world_size,
+            )
+            if hasattr(self.train_loader, "set_batch_seq"):
+                self.train_loader.set_batch_seq(new_dev_bs, active_seq_len)
+            else:
+                self.train_loader.batch_size = new_dev_bs
+                self.train_loader.seq_length = active_seq_len
+            self.train_accumulation_steps = new_accum
+            self._active_seq_length = active_seq_len
+            loader_reconfigured = True
+            if self.is_master:
+                print_rank0(
+                    f"[context_schedule step={step}] seq_len={active_seq_len} "
+                    f"device_batch_size={new_dev_bs} grad_accum={new_accum} "
+                    f"tokens_per_step={new_dev_bs * new_accum * self.world_size * active_seq_len:,}"
+                )
+        return active_seq_len, is_prefix_slice, loader_reconfigured
+
     def train_step(
-        self, x: torch.Tensor, y: torch.Tensor
+        self, x: torch.Tensor, y: torch.Tensor, step: int = 0
     ) -> tuple[torch.Tensor, Optional[Dict]]:
         """Execute a single training step."""
         self.model.train()
         metrics = None
+        self._last_logit_norm = None
+
+        active_seq_len, is_prefix_slice, _ = self._apply_context_schedule_for_step(step)
 
         for i in range(1, self.train_accumulation_steps + 1):
             with self.ctx:
-                _, loss = self.model(x, y)
+                if is_prefix_slice and active_seq_len < x.size(1):
+                    logits, loss = self.model(
+                        x[:, :active_seq_len].contiguous(),
+                        y[:, :active_seq_len].contiguous(),
+                    )
+                else:
+                    logits, loss = self.model(x, y)
+                if (
+                    self.is_master
+                    and step % 100 == 0
+                    and i == self.train_accumulation_steps
+                    and torch.is_tensor(logits)
+                ):
+                    with torch.no_grad():
+                        self._last_logit_norm = (
+                            torch.linalg.vector_norm(
+                                logits.detach(), dim=-1, dtype=torch.float32
+                            )
+                            .mean()
+                            .item()
+                        )
                 if isinstance(loss, dict):
                     metrics = {k: v for k, v in loss.items() if k != "total"}
                     loss = loss["total"]
@@ -765,7 +972,11 @@ class Trainer:
 
         self.optimizer.step()
         self.scheduler.step()
+        if self.is_master and step == 0:
+            for line in describe_update_paths(self.raw_model, self.optimizer):
+                print_rank0(line)
         self.model.zero_grad(set_to_none=True)
+        self._next_batch = (x, y)
 
         return train_loss, metrics
 
@@ -782,6 +993,7 @@ class Trainer:
         # Only reset dataloader if starting from scratch
         if start_step == 0:
             self.train_loader.reset()
+        self._apply_context_schedule_for_step(start_step)
         x, y = self.train_loader.next_batch()
 
         for step in range(start_step, self.args.num_iterations + 1):
@@ -830,8 +1042,14 @@ class Trainer:
             if last_step:
                 break
 
+            # Reconfigure loader if context_schedule switches on this step
+            _, _, reconfigured = self._apply_context_schedule_for_step(step)
+            if reconfigured:
+                x, y = self.train_loader.next_batch()
+
             # Training step
-            train_loss, metrics = self.train_step(x, y)
+            train_loss, metrics = self.train_step(x, y, step=step)
+            x, y = self._next_batch
 
             if self.is_master:
                 self._log_training_progress(
@@ -871,6 +1089,9 @@ class Trainer:
         log_msg += (
             f"train_time:{approx_time:.0f}ms step_avg:{approx_time/timed_steps:.2f}ms"
         )
+        logit_norm = getattr(self, "_last_logit_norm", None)
+        if logit_norm is not None:
+            log_msg += f" logit_norm:{logit_norm:.2f}"
 
         if metrics:
             log_msg += f" {metrics}"

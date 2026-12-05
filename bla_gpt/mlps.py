@@ -38,9 +38,13 @@ def zeropower_via_newtonschulz5(G, steps):
 
 
 def semi_orthogonal_init(dim_in, dim_out, steps=5):
+    # Support meta-device instantiation without materializing weights, and CPU fallback when CUDA is unavailable.
+    if torch.empty(0).device.type == "meta":
+        return torch.empty(dim_out, dim_in, device="meta")
+    device = "cuda" if torch.cuda.is_available() else "cpu"
     # default pytorch linear layer init
     weight = (1 / dim_in) ** 0.5 * (
-        2 * (torch.rand(dim_out, dim_in, device="cuda")) - 1.0
+        2 * (torch.rand(dim_out, dim_in, device=device)) - 1.0
     )
 
     w_std = weight.std(dim=0).mean()

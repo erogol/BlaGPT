@@ -76,8 +76,8 @@ class BestConfig(GPTConfig):
 
     # # engram config
     use_engram: bool = True
-    engram_layers=[1,2,3,4,5,6]
-    engram_ngram=3
+    engram_layers: list[int] = field(default_factory=lambda: [1, 2, 3, 4, 5, 6])
+    engram_ngram: int = 3
     engram_vocab_mult: int = 5
     engram_share_embedding: bool = True
     engram_variant: str = "minimal"
@@ -192,3 +192,40 @@ class BestConfig(GPTConfig):
             "pp_beta": 0.5,
         }
     )
+
+
+@dataclass
+class Best1BConfig(BestConfig):
+    """Locked 1B-active BlaGPT configuration for Atlantic-CC v1.0 streaming."""
+
+    block_size: int = 4096
+    vocab_size: int = 49152  # HuggingFaceTB/cosmo2-tokenizer (exact multiple of 64)
+    n_layer: int = 18
+    n_head: int = 16
+    n_kv_head: int = 16
+    n_embd: int = 2048
+    mlp_expand: int = 4  # d_ff = 8192
+    rope_theta: float = 1_000_000
+
+    # Middle layers proportional to 18L (shared Engram table + Latent Lattice)
+    engram_layers: list[int] = field(
+        default_factory=lambda: [2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+    )
+    lattice_layers: list[int] = field(
+        default_factory=lambda: [4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
+    )
+
+    # Tokenizer & streaming training defaults (50B tokens @ 1M tok/step)
+    tokenizer_backend: str = "huggingface"
+    tokenizer_name: str = "HuggingFaceTB/cosmo2-tokenizer"
+    sequence_length: int = 2048
+    batch_size: int = 512  # 512 * 2048 = 1,048,576 tokens/step
+    num_iterations: int = 47684  # ~50B tokens
+    warmup_iters: int = 1000
+    warmdown_iters: int = 7153  # final 15% WSD cooldown
+    final_lr_frac: float = 0.0
+    context_schedule: str = "0:512,2000:2048,40531:4096"
+    seq_curriculum_steps: int = 0  # superseded by context_schedule
+    val_loss_every: int = 1000
+    save_every: int = 2000
+    keep_last_n_checkpoints: int = 3

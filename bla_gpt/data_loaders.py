@@ -163,6 +163,11 @@ class DistributedDataLoader:
             ntok_total += int(shard_ntok)
         return ntok_total
 
+    def set_batch_seq(self, batch_size: int, seq_length: int) -> None:
+        """Update batch_size and seq_length for multi-stage context schedules."""
+        self.batch_size = int(batch_size)
+        self.seq_length = int(seq_length)
+
     def reset(self):
         """Reset loader to beginning of first shard."""
         self.current_shard = 0

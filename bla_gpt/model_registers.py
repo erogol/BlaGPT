@@ -18,6 +18,15 @@ def register_best():
 
 
 @register_model
+def register_best_1b():
+    from best_model_config import Best1BConfig
+
+    from bla_gpt import GPT
+
+    return Best1BConfig(), GPT
+
+
+@register_model
 def register_hyper_connections():
     """Dynamic Hyper-Connections with 4 residual streams."""
     from bla_gpt import GPT, GPTConfig
