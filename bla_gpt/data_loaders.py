@@ -7,11 +7,15 @@ Supports:
 - HuggingFace streaming datasets with on-the-fly tokenization
 """
 
+import copy
 import glob
 import hashlib
 import os
+import queue
+import threading
+import time
 from dataclasses import dataclass, field
-from typing import Iterator, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 import numpy as np
 import torch
@@ -21,6 +25,47 @@ try:
     import torch.distributed as dist
 except ImportError:
     dist = None
+
+_PREFETCH_ERROR = object()
+
+_TRANSIENT_ERROR_KEYWORDS = (
+    "429",
+    "500",
+    "502",
+    "503",
+    "504",
+    "timeout",
+    "timed out",
+    "connection",
+    "temporarily",
+    "reset by peer",
+    "broken pipe",
+    "rate limit",
+    "chunked",
+    "remote end closed",
+)
+
+
+def _is_transient_hf_error(exc: Exception) -> bool:
+    """Return True if exc looks like a transient network or HF Hub error."""
+    if isinstance(exc, (ConnectionError, TimeoutError, OSError)):
+        return True
+    # Match requests / urllib3 / httpx / huggingface_hub HTTP/network errors without hard imports
+    cls_names = {c.__name__ for c in type(exc).__mro__}
+    if cls_names & {
+        "RequestException",
+        "HTTPError",
+        "HfHubHTTPError",
+        "LocalEntryNotFoundError",
+        "RemoteProtocolError",
+        "ReadTimeout",
+        "ConnectTimeout",
+    }:
+        return True
+    if isinstance(exc, RuntimeError):
+        msg = str(exc).lower()
+        return any(kw in msg for kw in _TRANSIENT_ERROR_KEYWORDS)
+    return False
 
 
 def print_rank0(*args, **kwargs):
@@ -218,6 +263,11 @@ class HFDatasetConfig(Coqpit):
     # Caching options for validation data
     cache_tokens: bool = False
     cache_dir: Optional[str] = None
+    # Background prefetch & retry options
+    prefetch_batches: int = 4
+    max_retries: int = 5
+    retry_base_delay: float = 1.0
+    retry_max_delay: float = 60.0
 
 
 def generate_cache_key(
@@ -242,7 +292,10 @@ def generate_cache_key(
 class HFStreamingDataLoader:
     """Distributed data loader for HuggingFace streaming datasets.
 
-    Tokenizes on-the-fly and packs sequences efficiently.
+    Tokenizes on-the-fly, overlaps HTTP fetches + tokenization with GPU steps via
+    a background prefetch thread/queue, retries transient HF Hub / network errors
+    with exponential backoff, and exposes a deterministic checkpointable cursor
+    via state_dict() / load_state_dict().
     """
 
     def __init__(
@@ -253,6 +306,8 @@ class HFStreamingDataLoader:
         seq_length: int,
         process_rank: int,
         num_processes: int,
+        sleep_fn: Optional[Callable[[float], None]] = None,
+        device: Optional[str] = None,
     ):
         self.config = config
         self.tokenizer = tokenizer
@@ -260,18 +315,53 @@ class HFStreamingDataLoader:
         self.seq_length = seq_length
         self.process_rank = process_rank
         self.num_processes = num_processes
+        self._sleep = sleep_fn if sleep_fn is not None else time.sleep
+        self.device = device if device is not None else ("cuda" if torch.cuda.is_available() else "cpu")
 
         self._token_buffer: List[int] = []
         self._iterator: Optional[Iterator] = None
         self._dataset = None
+        self._epoch: int = 0
+        self._docs_consumed: int = 0
+        self.retry_count: int = 0
 
-        # Track approximate tokens seen
-        self.ntok_total = 0  # Will be updated during iteration
+        # Track tokens seen
+        self.ntok_total = 0
 
-        self._init_dataset()
+        # Prefetch worker state
+        self._prefetch_queue: Optional[queue.Queue] = None
+        self._prefetch_thread: Optional[threading.Thread] = None
+        self._stop_event = threading.Event()
+        self._producer_ntok_total: int = 0
 
-    def _init_dataset(self):
-        """Initialize the HuggingFace dataset."""
+        self._init_dataset(epoch=0)
+        self._last_cursor: Dict[str, Any] = self._capture_cursor_snapshot(ntok_total=0)
+        self._start_prefetch()
+
+    def _call_with_retry(self, fn: Callable[[], Any], op_name: str = "hf_stream") -> Any:
+        """Execute fn with exponential backoff on transient HF Hub / network errors."""
+        max_retries = max(0, int(self.config.max_retries))
+        base_delay = float(self.config.retry_base_delay)
+        max_delay = float(self.config.retry_max_delay)
+
+        attempt = 0
+        while True:
+            try:
+                return fn()
+            except Exception as exc:
+                if not _is_transient_hf_error(exc) or attempt >= max_retries:
+                    raise
+                delay = min(max_delay, base_delay * (2 ** attempt))
+                self.retry_count += 1
+                attempt += 1
+                print_rank0(
+                    f"[HFStreamingDataLoader] transient error during {op_name} "
+                    f"(attempt {attempt}/{max_retries}): {exc}; retrying in {delay:.2f}s"
+                )
+                self._sleep(delay)
+
+    def _build_dataset(self):
+        """Load and configure the HuggingFace streaming dataset with retries."""
         from datasets import load_dataset
         from datasets.distributed import split_dataset_by_node
 
@@ -281,61 +371,245 @@ class HFStreamingDataLoader:
 
             disable_progress_bar()
 
-        try:
-            self._dataset = load_dataset(
+        def _load():
+            return load_dataset(
                 self.config.dataset_name,
                 self.config.dataset_config,
                 split=self.config.split,
                 streaming=self.config.streaming,
             )
+
+        try:
+            ds = self._call_with_retry(_load, op_name="load_dataset")
         except Exception as e:
             raise ValueError(
                 f"Failed to load dataset '{self.config.dataset_name}' "
                 f"with config '{self.config.dataset_config}': {e}"
-            )
+            ) from e
 
         # Apply take/skip for train/val splitting (streaming datasets don't support slice syntax)
-        # For validation: take first N samples
         if self.config.take_samples is not None:
-            self._dataset = self._dataset.take(self.config.take_samples)
-        # For training: skip first N samples (those used for validation)
+            ds = ds.take(self.config.take_samples)
         if self.config.skip_samples > 0:
-            self._dataset = self._dataset.skip(self.config.skip_samples)
+            ds = ds.skip(self.config.skip_samples)
 
         # Shard across processes for distributed training
-        # For IterableDataset (streaming), use split_dataset_by_node
         if self.num_processes > 1:
-            self._dataset = split_dataset_by_node(
-                self._dataset,
+            ds = split_dataset_by_node(
+                ds,
                 rank=self.process_rank,
                 world_size=self.num_processes,
             )
 
         # Shuffle with buffer
         if self.config.shuffle_buffer_size > 0:
-            self._dataset = self._dataset.shuffle(
+            ds = ds.shuffle(
                 seed=self.config.seed, buffer_size=self.config.shuffle_buffer_size
             )
 
+        return ds
+
+    def _init_dataset(self, epoch: int = 0, docs_to_skip: int = 0, dataset_state: Optional[Dict[str, Any]] = None):
+        """Initialize the HuggingFace dataset and position iterator at (epoch, docs_to_skip)."""
+        self._dataset = self._build_dataset()
+        self._epoch = int(epoch)
+        if hasattr(self._dataset, "set_epoch"):
+            self._dataset.set_epoch(self._epoch)
+
+        if dataset_state is not None and hasattr(self._dataset, "load_state_dict"):
+            self._dataset.load_state_dict(copy.deepcopy(dataset_state))
+            self._iterator = iter(self._dataset)
+            self._docs_consumed = int(docs_to_skip)
+            return
+
         self._iterator = iter(self._dataset)
+        self._docs_consumed = 0
+        # Deterministically fast-forward to docs_to_skip
+        for _ in range(int(docs_to_skip)):
+            try:
+                next(self._iterator)
+                self._docs_consumed += 1
+            except StopIteration:
+                self._epoch += 1
+                if hasattr(self._dataset, "set_epoch"):
+                    self._dataset.set_epoch(self._epoch)
+                self._iterator = iter(self._dataset)
+                self._docs_consumed = 0
+
+    def _capture_cursor_snapshot(self, ntok_total: int) -> Dict[str, Any]:
+        """Capture an immutable cursor snapshot after a batch is produced."""
+        ds_state = None
+        if self._dataset is not None and hasattr(self._dataset, "state_dict"):
+            try:
+                ds_state = copy.deepcopy(self._dataset.state_dict())
+            except Exception:
+                ds_state = None
+        return {
+            "version": 1,
+            "epoch": self._epoch,
+            "docs_consumed": self._docs_consumed,
+            "token_buffer": list(self._token_buffer),
+            "ntok_total": int(ntok_total),
+            "batch_size": self.batch_size,
+            "seq_length": self.seq_length,
+            "process_rank": self.process_rank,
+            "num_processes": self.num_processes,
+            "dataset_state": ds_state,
+        }
+
+    def _stop_prefetch(self) -> None:
+        """Stop background prefetch thread and drain queue cleanly."""
+        self._stop_event.set()
+        if self._prefetch_queue is not None:
+            while True:
+                try:
+                    self._prefetch_queue.get_nowait()
+                except queue.Empty:
+                    break
+        if self._prefetch_thread is not None and self._prefetch_thread.is_alive():
+            self._prefetch_thread.join(timeout=5.0)
+        self._prefetch_thread = None
+        self._prefetch_queue = None
+        self._stop_event.clear()
+
+    def _start_prefetch(self) -> None:
+        """Start background prefetch worker thread when prefetch_batches > 0."""
+        prefetch_n = int(getattr(self.config, "prefetch_batches", 0))
+        if prefetch_n <= 0:
+            self._prefetch_queue = None
+            self._prefetch_thread = None
+            return
+        self._stop_event.clear()
+        self._prefetch_queue = queue.Queue(maxsize=prefetch_n)
+        self._prefetch_thread = threading.Thread(
+            target=self._prefetch_worker,
+            name=f"hf-prefetch-r{self.process_rank}",
+            daemon=True,
+        )
+        self._prefetch_thread.start()
+
+    def _prefetch_worker(self) -> None:
+        """Producer loop: fetches, tokenizes, and packs batches into _prefetch_queue."""
+        q = self._prefetch_queue
+        assert q is not None
+        while not self._stop_event.is_set():
+            try:
+                item = self._produce_batch()
+            except Exception as exc:
+                while not self._stop_event.is_set():
+                    try:
+                        q.put((_PREFETCH_ERROR, exc), timeout=0.05)
+                        return
+                    except queue.Full:
+                        continue
+                return
+            while not self._stop_event.is_set():
+                try:
+                    q.put(item, timeout=0.05)
+                    break
+                except queue.Full:
+                    continue
+
+    def close(self) -> None:
+        """Stop background prefetch worker thread."""
+        self._stop_prefetch()
+
+    def __del__(self):
+        try:
+            self._stop_prefetch()
+        except Exception:
+            pass
 
     def reset(self):
-        """Reset the data loader by reinitializing the iterator."""
+        """Reset the data loader to the beginning of the stream."""
+        self._stop_prefetch()
         self._token_buffer = []
-        self._init_dataset()
+        self._epoch = 0
+        self._docs_consumed = 0
+        self.ntok_total = 0
+        self._producer_ntok_total = 0
+        self._init_dataset(epoch=0)
+        self._last_cursor = self._capture_cursor_snapshot(ntok_total=0)
+        self._start_prefetch()
+
+    def set_batch_seq(self, batch_size: int, seq_length: int) -> None:
+        """Update batch_size/seq_length without dropping prefetched tokens."""
+        new_bs = int(batch_size)
+        new_seq = int(seq_length)
+        if new_bs == self.batch_size and new_seq == self.seq_length:
+            return
+        cursor = copy.deepcopy(self._last_cursor)
+        self.batch_size = new_bs
+        self.seq_length = new_seq
+        cursor["batch_size"] = new_bs
+        cursor["seq_length"] = new_seq
+        self.load_state_dict(cursor)
+
+    def state_dict(self) -> Dict[str, Any]:
+        """Return a deterministic checkpointable cursor for the last consumed batch."""
+        return copy.deepcopy(self._last_cursor)
+
+    def load_state_dict(self, state: Dict[str, Any]) -> None:
+        """Restore stream cursor so subsequent next_batch() calls continue seamlessly."""
+        self._stop_prefetch()
+        epoch = int(state.get("epoch", 0))
+        docs_consumed = int(state.get("docs_consumed", 0))
+        token_buffer = list(state.get("token_buffer", []))
+        ntok_total = int(state.get("ntok_total", 0))
+        ds_state = state.get("dataset_state", None)
+
+        self._token_buffer = token_buffer
+        self.ntok_total = ntok_total
+        self._producer_ntok_total = ntok_total
+        self._init_dataset(epoch=epoch, docs_to_skip=docs_consumed, dataset_state=ds_state)
+        self._last_cursor = self._capture_cursor_snapshot(ntok_total=ntok_total)
+        self._start_prefetch()
+
+    def _next_example_with_retry(self) -> Dict[str, Any]:
+        """Fetch next document from iterator, retrying transient network/HF errors."""
+        max_retries = max(0, int(self.config.max_retries))
+        base_delay = float(self.config.retry_base_delay)
+        max_delay = float(self.config.retry_max_delay)
+
+        attempt = 0
+        need_reinit = False
+        target_docs = self._docs_consumed
+        while True:
+            try:
+                if need_reinit:
+                    self._init_dataset(epoch=self._epoch, docs_to_skip=target_docs)
+                    need_reinit = False
+                example = next(self._iterator)
+                self._docs_consumed += 1
+                return example
+            except StopIteration:
+                self._epoch += 1
+                if hasattr(self._dataset, "set_epoch"):
+                    self._dataset.set_epoch(self._epoch)
+                self._iterator = iter(self._dataset)
+                self._docs_consumed = 0
+                target_docs = 0
+                need_reinit = False
+            except Exception as exc:
+                if not _is_transient_hf_error(exc) or attempt >= max_retries:
+                    raise
+                delay = min(max_delay, base_delay * (2 ** attempt))
+                self.retry_count += 1
+                attempt += 1
+                print_rank0(
+                    f"[HFStreamingDataLoader] transient stream error at epoch={self._epoch} "
+                    f"doc={target_docs} (attempt {attempt}/{max_retries}): {exc}; "
+                    f"retrying in {delay:.2f}s"
+                )
+                self._sleep(delay)
+                need_reinit = True
 
     def _fill_buffer(self, min_tokens: int):
         """Fill token buffer until we have at least min_tokens."""
         eos_id = self.tokenizer.eos_token_id
 
         while len(self._token_buffer) < min_tokens:
-            try:
-                example = next(self._iterator)
-            except StopIteration:
-                # Reinitialize iterator when exhausted
-                self._iterator = iter(self._dataset)
-                example = next(self._iterator)
-
+            example = self._next_example_with_retry()
             text = example.get(self.config.text_column, "")
             if not text:
                 continue
@@ -345,8 +619,8 @@ class HFStreamingDataLoader:
             tokens.append(eos_id)
             self._token_buffer.extend(tokens)
 
-    def next_batch(self) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Get next batch of (input, target) tensors."""
+    def _produce_batch(self) -> Tuple[torch.Tensor, torch.Tensor, Dict[str, Any]]:
+        """Produce one CPU (x, y) batch and its exact post-batch cursor snapshot."""
         B, T = self.batch_size, self.seq_length
         needed_tokens = B * T + 1
 
@@ -356,15 +630,30 @@ class HFStreamingDataLoader:
         batch_tokens = self._token_buffer[:needed_tokens]
         self._token_buffer = self._token_buffer[needed_tokens - 1 :]  # Keep last token for continuity
 
-        # Convert to tensor
         buf = torch.tensor(batch_tokens, dtype=torch.long)
         x = buf[:-1].view(B, T)
         y = buf[1:].view(B, T)
 
-        # Track tokens seen
-        self.ntok_total += B * T
+        self._producer_ntok_total += B * T
+        cursor = self._capture_cursor_snapshot(ntok_total=self._producer_ntok_total)
+        return x, y, cursor
 
-        return x.cuda(), y.cuda()
+    def next_batch(self) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Get next batch of (input, target) tensors."""
+        if self._prefetch_queue is not None:
+            item = self._prefetch_queue.get()
+            if len(item) == 2 and item[0] is _PREFETCH_ERROR:
+                raise item[1]
+            x, y, cursor = item
+        else:
+            x, y, cursor = self._produce_batch()
+
+        self._last_cursor = cursor
+        self.ntok_total = cursor["ntok_total"]
+
+        if self.device == "cuda":
+            return x.cuda(non_blocking=True), y.cuda(non_blocking=True)
+        return x, y
 
 
 class CachedHFValidationLoader:

@@ -227,6 +227,22 @@ class Hyperparameters(Coqpit):
         default=None,
         metadata={"help": "Directory for validation token cache (default: data/hf_cache)"}
     )
+    hf_prefetch_batches: int = field(
+        default=4,
+        metadata={"help": "Number of batches to prefetch in a background thread for HF streaming (0 disables)"}
+    )
+    hf_max_retries: int = field(
+        default=5,
+        metadata={"help": "Maximum retries on transient HF Hub / network errors"}
+    )
+    hf_retry_base_delay: float = field(
+        default=1.0,
+        metadata={"help": "Base exponential backoff delay in seconds for HF streaming retries"}
+    )
+    hf_retry_max_delay: float = field(
+        default=60.0,
+        metadata={"help": "Maximum exponential backoff delay in seconds for HF streaming retries"}
+    )
     # Tokenizer configuration
     tokenizer_backend: str = field(
         default="tiktoken",
@@ -533,9 +549,13 @@ class Trainer:
             split=self.args.hf_split,
             text_column=self.args.hf_text_column,
             shuffle_buffer_size=self.args.hf_shuffle_buffer,
-            seed=42,
+            seed=self.args.seed,
             # Skip validation samples if using same source
             skip_samples=self.args.hf_val_samples if same_source else 0,
+            prefetch_batches=self.args.hf_prefetch_batches,
+            max_retries=self.args.hf_max_retries,
+            retry_base_delay=self.args.hf_retry_base_delay,
+            retry_max_delay=self.args.hf_retry_max_delay,
         )
 
         val_config = HFDatasetConfig(
@@ -544,12 +564,16 @@ class Trainer:
             split=self.args.hf_val_split,
             text_column=self.args.hf_text_column,
             shuffle_buffer_size=0,  # No shuffling for validation - ensures consistent samples
-            seed=42,
+            seed=self.args.seed,
             # Take only N samples if using same source
             take_samples=self.args.hf_val_samples if same_source else None,
             # Caching options
             cache_tokens=self.args.hf_cache_val_tokens,
             cache_dir=self.args.hf_val_cache_dir,
+            prefetch_batches=0,
+            max_retries=self.args.hf_max_retries,
+            retry_base_delay=self.args.hf_retry_base_delay,
+            retry_max_delay=self.args.hf_retry_max_delay,
         )
 
         try:
@@ -770,7 +794,12 @@ class Trainer:
         dist.all_reduce(val_loss, op=dist.ReduceOp.AVG)
         return val_loss / self.val_steps
 
-    def save_checkpoint(self, step: int, val_loss: Optional[float] = None):
+    def save_checkpoint(
+        self,
+        step: int,
+        val_loss: Optional[float] = None,
+        dataloader_state: Optional[Dict[str, Any]] = None,
+    ):
         """Save model checkpoint with complete training state for resumption."""
         log = {
             "step": step,
@@ -782,14 +811,18 @@ class Trainer:
             "best_val_loss": self.best_val_loss,
             "rng_state": {
                 "torch": torch.get_rng_state(),
-                "torch_cuda": torch.cuda.get_rng_state_all(),
+                "torch_cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else [],
                 "numpy": np.random.get_state(),
                 "python": random.getstate(),
             },
         }
 
-        # Save dataloader state if available (for DistributedDataLoader)
-        if hasattr(self.train_loader, 'current_shard') and hasattr(self.train_loader, 'current_position'):
+        # Save dataloader state (stream cursor state_dict or binary shard cursor)
+        if dataloader_state is not None:
+            log["dataloader_state"] = dataloader_state
+        elif hasattr(self.train_loader, "state_dict"):
+            log["dataloader_state"] = self.train_loader.state_dict()
+        elif hasattr(self.train_loader, "current_shard") and hasattr(self.train_loader, "current_position"):
             log["dataloader_state"] = {
                 "current_shard": self.train_loader.current_shard,
                 "current_position": self.train_loader.current_position,
@@ -861,14 +894,22 @@ class Trainer:
         if 'rng_state' in checkpoint:
             rng_state = checkpoint['rng_state']
             torch.set_rng_state(rng_state['torch'])
-            torch.cuda.set_rng_state_all(rng_state['torch_cuda'])
+            if torch.cuda.is_available() and rng_state.get('torch_cuda'):
+                torch.cuda.set_rng_state_all(rng_state['torch_cuda'])
             np.random.set_state(rng_state['numpy'])
             random.setstate(rng_state['python'])
 
-        # Restore dataloader state (for DistributedDataLoader)
+        # Restore dataloader state (stream cursor state_dict or binary shard cursor)
         if 'dataloader_state' in checkpoint:
             dl_state = checkpoint['dataloader_state']
-            if hasattr(self.train_loader, 'current_shard') and hasattr(self.train_loader, 'current_position'):
+            if hasattr(self.train_loader, 'load_state_dict'):
+                if isinstance(dl_state, dict) and 'per_rank' in dl_state:
+                    rank_states = dl_state['per_rank']
+                    if self.rank < len(rank_states):
+                        self.train_loader.load_state_dict(rank_states[self.rank])
+                else:
+                    self.train_loader.load_state_dict(dl_state)
+            elif hasattr(self.train_loader, 'current_shard') and hasattr(self.train_loader, 'current_position'):
                 self.train_loader.current_shard = dl_state['current_shard']
                 self.train_loader.current_position = dl_state['current_position']
 
@@ -1029,15 +1070,25 @@ class Trainer:
                 t0 = time.time()
 
             # Checkpoint saving
-            if self.is_master and (
-                last_step
-                or (self.args.save_every > 0 and step % self.args.save_every == 0)
-            ):
-                torch.cuda.synchronize()
-                training_time_ms += 1000 * (time.time() - t0)
-                self.save_checkpoint(step)
-                torch.cuda.synchronize()
-                t0 = time.time()
+            should_save = last_step or (
+                self.args.save_every > 0 and step % self.args.save_every == 0
+            )
+            if should_save:
+                gathered_dl_state = None
+                if (
+                    dist.is_initialized()
+                    and self.world_size > 1
+                    and hasattr(self.train_loader, "state_dict")
+                ):
+                    rank_states = [None] * self.world_size
+                    dist.all_gather_object(rank_states, self.train_loader.state_dict())
+                    gathered_dl_state = {"per_rank": rank_states}
+                if self.is_master:
+                    torch.cuda.synchronize()
+                    training_time_ms += 1000 * (time.time() - t0)
+                    self.save_checkpoint(step, dataloader_state=gathered_dl_state)
+                    torch.cuda.synchronize()
+                    t0 = time.time()
 
             if last_step:
                 break
