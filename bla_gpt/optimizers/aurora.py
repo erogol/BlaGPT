@@ -19,6 +19,31 @@ byte-identical to the vendored implementation above.
 import math
 
 import torch
+import torch.distributed as dist
+
+
+def _assign_aurora_owners(params: list[torch.Tensor], world_size: int) -> list[int]:
+    """Greedy FLOPs-balanced assignment of 2D Aurora params across DDP ranks."""
+    loads = [0] * world_size
+    owners = [0] * len(params)
+    order = sorted(
+        range(len(params)),
+        key=lambda i: (
+            params[i].size(0)
+            * (params[i].numel() // max(params[i].size(0), 1))
+            * min(params[i].size(0), params[i].numel() // max(params[i].size(0), 1))
+        ),
+        reverse=True,
+    )
+    for idx in order:
+        p = params[idx]
+        m = p.size(0)
+        n = p.numel() // max(m, 1)
+        cost = m * n * min(m, n)
+        rank_id = min(range(world_size), key=lambda r: loads[r])
+        owners[idx] = rank_id
+        loads[rank_id] += cost
+    return owners
 
 
 @torch.no_grad()
@@ -98,13 +123,7 @@ def cautious_decay_(W: torch.Tensor, update: torch.Tensor, decay: float) -> torc
     return W
 
 
-@torch.no_grad()
-def polar(G: torch.Tensor) -> torch.Tensor:
-    """Polar factor via 12-step simple-quintic Newton-Schulz.
-
-    For G with SVD G = U S V^T, returns U V^T (all non-zero singular values
-    mapped to 1). Vendored from aurora-release/src/polar.py.
-    """
+def _polar_core(G: torch.Tensor) -> torch.Tensor:
     assert G.ndim >= 2
     X = G.bfloat16()
     if G.size(-2) > G.size(-1):
@@ -122,6 +141,24 @@ def polar(G: torch.Tensor) -> torch.Tensor:
     if G.size(-2) > G.size(-1):
         X = X.mT
     return X
+
+
+_POLAR_COMPILED = None
+
+
+@torch.no_grad()
+def polar(G: torch.Tensor) -> torch.Tensor:
+    """Polar factor via 12-step simple-quintic Newton-Schulz.
+
+    For G with SVD G = U S V^T, returns U V^T (all non-zero singular values
+    mapped to 1). Vendored from aurora-release/src/polar.py.
+    """
+    global _POLAR_COMPILED
+    if G.is_cuda:
+        if _POLAR_COMPILED is None:
+            _POLAR_COMPILED = torch.compile(_polar_core, dynamic=True)
+        return _POLAR_COMPILED(G)
+    return _polar_core(G)
 
 
 @torch.no_grad()
@@ -152,6 +189,8 @@ def aurora(
     normuon_v=None,
     normuon_beta2=0.95,
     normuon_eps=1e-10,
+    skip_momentum_update=False,
+    finite_acc=None,
 ):
     """Aurora update rule. Vendored from aurora-release/src/aurora.py.
 
@@ -193,13 +232,15 @@ def aurora(
         raise ValueError(f"pp_beta must be positive, got {pp_beta}")
 
     # SGD-momentum (Nesterov by default). Fast rail, always updated.
-    momentum.lerp_(G, 1 - mu)
+    if not skip_momentum_update:
+        momentum.lerp_(G, 1 - mu)
     if twin_rail:
         # Slow rail: a second, slower-moving EMA of the gradient (ANVIL2-style
         # twin-rail velocity). Blended in only after the engage step.
         if momentum_slow is None:
             raise ValueError("twin_rail=True requires a momentum_slow buffer")
-        momentum_slow.lerp_(G, 1 - slow_beta)
+        if not skip_momentum_update:
+            momentum_slow.lerp_(G, 1 - slow_beta)
         if step < rail_engage_step:
             blended = momentum
         else:
@@ -249,7 +290,9 @@ def aurora(
     else:
         # Spectral aspect-ratio scaling (Muon convention). Bit-identical to F99.
         update *= max(1, G.size(-2) / G.size(-1)) ** 0.5
-    if not update.isfinite().all():
+    if finite_acc is not None:
+        finite_acc.append((tuple(W.shape), update.isfinite().all()))
+    elif not update.isfinite().all():
         raise RuntimeError(
             f"aurora produced non-finite update for parameter of shape {tuple(W.shape)}. "
             "Check for NaN/Inf in gradients or an ill-conditioned weight matrix."
@@ -406,6 +449,7 @@ class Aurora(torch.optim.Optimizer):
             ############################
             #          Aurora          #
             ############################
+            aurora_items = []
             for p in group["params"]:
                 if not self.state[p].get("use_aurora", False):
                     continue
@@ -428,34 +472,136 @@ class Aurora(torch.optim.Optimizer):
                     )
                 if group["aurora_twin_rail"] or group["samuon_lite"]:
                     state["step"] = state.get("step", 0) + 1
-                aurora(
-                    w2d,
-                    g2d,
-                    state["momentum_buffer"],
-                    eta=lr,
-                    weight_decay=group["weight_decay"],
-                    mu=group["mu"],
-                    nesterov=group["nesterov"],
-                    pp_iterations=group["pp_iterations"],
-                    pp_beta=group["pp_beta"],
-                    eps=group["eps"],
-                    rms_match=group["rms_match"],
-                    twin_rail=group["aurora_twin_rail"],
-                    momentum_slow=state.get("momentum_buffer_slow"),
-                    slow_beta=group["rail_slow_beta"],
-                    step=state.get("step", 0),
-                    rail_engage_step=group["rail_engage_step"],
-                    rail_fast_weight=group["rail_fast_weight"],
-                    samuon_lite=group["samuon_lite"],
-                    samuon_gamma=group["samuon_gamma"],
-                    samuon_warmup_steps=group["samuon_warmup_steps"],
-                    samuon_power_iters=group["samuon_power_iters"],
-                    cautious_wd=group.get("cautious_wd", False),
-                    normuon=group.get("normuon", False),
-                    normuon_v=state.get("normuon_v"),
-                    normuon_beta2=group.get("normuon_beta2", 0.95),
-                    normuon_eps=group.get("normuon_eps", 1e-10),
+                aurora_items.append((p, w2d, g2d, state))
+
+            use_sharded = (
+                len(aurora_items) > 1
+                and dist.is_available()
+                and dist.is_initialized()
+                and dist.get_world_size() > 1
+                and not group.get("normuon", False)
+                and all(p.is_cuda for p, _, _, _ in aurora_items)
+            )
+            finite_acc = []
+            if use_sharded:
+                rank = dist.get_rank()
+                world_size = dist.get_world_size()
+                owners = _assign_aurora_owners(
+                    [p for p, _, _, _ in aurora_items], world_size
                 )
+                mu = group["mu"]
+                slow_beta = group["rail_slow_beta"]
+                twin_rail = group["aurora_twin_rail"]
+                # Keep momentum buffers identical across all ranks for rank-0 checkpointing.
+                m_bufs = [state["momentum_buffer"] for _, _, _, state in aurora_items]
+                g2ds = [g2d for _, _, g2d, _ in aurora_items]
+                torch._foreach_lerp_(m_bufs, g2ds, 1 - mu)
+                if twin_rail:
+                    m_slow = [state["momentum_buffer_slow"] for _, _, _, state in aurora_items]
+                    torch._foreach_lerp_(m_slow, g2ds, 1 - slow_beta)
+                for (p, w2d, g2d, state), rank_id in zip(aurora_items, owners):
+                    if rank_id != rank:
+                        continue
+                    aurora(
+                        w2d,
+                        g2d,
+                        state["momentum_buffer"],
+                        eta=lr,
+                        weight_decay=group["weight_decay"],
+                        mu=mu,
+                        nesterov=group["nesterov"],
+                        pp_iterations=group["pp_iterations"],
+                        pp_beta=group["pp_beta"],
+                        eps=group["eps"],
+                        rms_match=group["rms_match"],
+                        twin_rail=twin_rail,
+                        momentum_slow=state.get("momentum_buffer_slow"),
+                        slow_beta=slow_beta,
+                        step=state.get("step", 0),
+                        rail_engage_step=group["rail_engage_step"],
+                        rail_fast_weight=group["rail_fast_weight"],
+                        samuon_lite=group["samuon_lite"],
+                        samuon_gamma=group["samuon_gamma"],
+                        samuon_warmup_steps=group["samuon_warmup_steps"],
+                        samuon_power_iters=group["samuon_power_iters"],
+                        cautious_wd=group.get("cautious_wd", False),
+                        normuon=False,
+                        normuon_v=None,
+                        normuon_beta2=group.get("normuon_beta2", 0.95),
+                        normuon_eps=group.get("normuon_eps", 1e-10),
+                        skip_momentum_update=True,
+                        finite_acc=finite_acc,
+                    )
+                # Pack owned params per (rank_id, dtype) into one flat buffer so NVLink
+                # runs ~world_size broadcasts instead of one per parameter tensor.
+                buckets: dict[tuple[int, torch.dtype], list[torch.Tensor]] = {}
+                for (p, _, _, _), rank_id in zip(aurora_items, owners):
+                    buckets.setdefault((rank_id, p.dtype), []).append(p)
+                bcast_entries = []
+                for (rank_id, dtype), plist in buckets.items():
+                    if len(plist) == 1:
+                        work = dist.broadcast(plist[0].data, src=rank_id, async_op=True)
+                        bcast_entries.append((work, rank_id, None, None))
+                    else:
+                        sizes = [p.numel() for p in plist]
+                        if rank == rank_id:
+                            flat = torch.cat([p.data.reshape(-1) for p in plist])
+                        else:
+                            flat = torch.empty(
+                                sum(sizes), dtype=dtype, device=plist[0].device
+                            )
+                        work = dist.broadcast(flat, src=rank_id, async_op=True)
+                        bcast_entries.append((work, rank_id, flat, (plist, sizes)))
+                for work, rank_id, flat, unpack in bcast_entries:
+                    work.wait()
+                    if unpack is not None and rank != rank_id:
+                        plist, sizes = unpack
+                        dsts = [p.data for p in plist]
+                        srcs = [
+                            chunk.view_as(p.data)
+                            for p, chunk in zip(plist, flat.split(sizes))
+                        ]
+                        torch._foreach_copy_(dsts, srcs)
+            else:
+                for p, w2d, g2d, state in aurora_items:
+                    aurora(
+                        w2d,
+                        g2d,
+                        state["momentum_buffer"],
+                        eta=lr,
+                        weight_decay=group["weight_decay"],
+                        mu=group["mu"],
+                        nesterov=group["nesterov"],
+                        pp_iterations=group["pp_iterations"],
+                        pp_beta=group["pp_beta"],
+                        eps=group["eps"],
+                        rms_match=group["rms_match"],
+                        twin_rail=group["aurora_twin_rail"],
+                        momentum_slow=state.get("momentum_buffer_slow"),
+                        slow_beta=group["rail_slow_beta"],
+                        step=state.get("step", 0),
+                        rail_engage_step=group["rail_engage_step"],
+                        rail_fast_weight=group["rail_fast_weight"],
+                        samuon_lite=group["samuon_lite"],
+                        samuon_gamma=group["samuon_gamma"],
+                        samuon_warmup_steps=group["samuon_warmup_steps"],
+                        samuon_power_iters=group["samuon_power_iters"],
+                        cautious_wd=group.get("cautious_wd", False),
+                        normuon=group.get("normuon", False),
+                        normuon_v=state.get("normuon_v"),
+                        normuon_beta2=group.get("normuon_beta2", 0.95),
+                        normuon_eps=group.get("normuon_eps", 1e-10),
+                        finite_acc=finite_acc,
+                    )
+
+            if finite_acc:
+                if not torch.stack([f for _, f in finite_acc]).all().item():
+                    for shape, f in finite_acc:
+                        if not f.item():
+                            raise RuntimeError(
+                                f"aurora produced non-finite update for parameter of shape {shape}. "
+                                "Check for NaN/Inf in gradients or an ill-conditioned weight matrix."
+                            )
 
             ############################
             #       AdamW backup       #

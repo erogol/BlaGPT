@@ -7,6 +7,7 @@ import subprocess
 import sys
 import time
 from argparse import ArgumentParser
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple, Union
 
@@ -111,7 +112,7 @@ def resolve_context_length(
 def compute_step_batch_config(
     target_tokens_per_step: int,
     active_seq_len: int,
-    max_device_batch_size: int,
+    max_device_batch_size: Optional[int],
     world_size: int,
     max_device_tokens: Optional[int] = None,
 ) -> Tuple[int, int]:
@@ -119,7 +120,8 @@ def compute_step_batch_config(
 
     When max_device_tokens is provided, caps device_batch_size so that
     device_batch_size * active_seq_len <= max_device_tokens (preventing VRAM OOM
-    when context_schedule increases active_seq_len beyond the base sequence_length).
+    when context_schedule increases active_seq_len beyond the base sequence_length,
+    and allowing scale-up at shorter seq_len when max_device_batch_size is None).
     """
     denom = world_size * active_seq_len
     if target_tokens_per_step % denom != 0:
@@ -128,7 +130,12 @@ def compute_step_batch_config(
             f"world_size * active_seq_len ({world_size} * {active_seq_len} = {denom})"
         )
     total_seqs_per_rank = target_tokens_per_step // denom
-    effective_max_bs = max_device_batch_size
+    if max_device_batch_size is not None:
+        effective_max_bs = max_device_batch_size
+    elif max_device_tokens is not None and max_device_tokens > 0:
+        effective_max_bs = max(1, max_device_tokens // active_seq_len)
+    else:
+        effective_max_bs = total_seqs_per_rank
     if max_device_tokens is not None and max_device_tokens > 0:
         effective_max_bs = min(effective_max_bs, max(1, max_device_tokens // active_seq_len))
     dev_bs = min(effective_max_bs, total_seqs_per_rank)
@@ -166,6 +173,10 @@ class Hyperparameters(Coqpit):
     compile_model: bool = field(
         default=False,
         metadata={"help": "Compile model with torch.compile for better performance"}
+    )
+    find_unused_parameters: bool = field(
+        default=False,
+        metadata={"help": "Enable DDP find_unused_parameters (only needed for models with conditional branches)"}
     )
     input_bin: str = field(
         default="../data/fineweb10B/fineweb_train_*.bin",
@@ -478,9 +489,10 @@ class Trainer:
         self.model = DDP(
             self.model,
             device_ids=[self.local_rank],
-            find_unused_parameters=True,
+            find_unused_parameters=self.args.find_unused_parameters,
             broadcast_buffers=False,
             gradient_as_bucket_view=True,
+            bucket_cap_mb=128,
         )
         self.raw_model = self.model.module
         self.ctx = autocast(
@@ -1047,7 +1059,7 @@ class Trainer:
             new_dev_bs, new_accum = compute_step_batch_config(
                 target_tokens_per_step=self.target_tokens_per_step,
                 active_seq_len=active_seq_len,
-                max_device_batch_size=self.args.device_batch_size,
+                max_device_batch_size=None,
                 world_size=self.world_size,
                 max_device_tokens=self.args.device_batch_size * self.args.sequence_length,
             )
@@ -1078,44 +1090,42 @@ class Trainer:
         active_seq_len, is_prefix_slice, _ = self._apply_context_schedule_for_step(step)
 
         for i in range(1, self.train_accumulation_steps + 1):
-            with self.ctx:
-                if is_prefix_slice and active_seq_len < x.size(1):
-                    logits, loss = self.model(
-                        x[:, :active_seq_len].contiguous(),
-                        y[:, :active_seq_len].contiguous(),
-                    )
-                else:
-                    logits, loss = self.model(x, y)
-                if (
-                    self.is_master
-                    and step % 100 == 0
-                    and i == self.train_accumulation_steps
-                    and torch.is_tensor(logits)
-                ):
-                    with torch.no_grad():
-                        self._last_logit_norm = (
-                            torch.linalg.vector_norm(
-                                logits.detach(), dim=-1, dtype=torch.float32
-                            )
-                            .mean()
-                            .item()
+            sync_ctx = self.model.no_sync() if i < self.train_accumulation_steps else nullcontext()
+            with sync_ctx:
+                with self.ctx:
+                    if is_prefix_slice and active_seq_len < x.size(1):
+                        logits, loss = self.model(
+                            x[:, :active_seq_len].contiguous(),
+                            y[:, :active_seq_len].contiguous(),
                         )
-                if isinstance(loss, dict):
-                    metrics = {k: v for k, v in loss.items() if k != "total"}
-                    loss = loss["total"]
-                train_loss = loss.detach()
+                    else:
+                        logits, loss = self.model(x, y)
+                    if (
+                        self.is_master
+                        and step % 100 == 0
+                        and i == self.train_accumulation_steps
+                        and torch.is_tensor(logits)
+                    ):
+                        with torch.no_grad():
+                            self._last_logit_norm = (
+                                torch.linalg.vector_norm(
+                                    logits.detach(), dim=-1, dtype=torch.float32
+                                )
+                                .mean()
+                                .item()
+                            )
+                    if isinstance(loss, dict):
+                        metrics = {k: v for k, v in loss.items() if k != "total"}
+                        loss = loss["total"]
+                    train_loss = loss.detach()
 
-            x, y = self.train_loader.next_batch()
-
-            if i < self.train_accumulation_steps:
-                with self.model.no_sync():
-                    loss.backward()
-            else:
+                x, y = self.train_loader.next_batch()
                 loss.backward()
 
-        for p in self.model.parameters():
-            if p.grad is not None:
-                p.grad /= self.train_accumulation_steps
+        if self.train_accumulation_steps > 1:
+            grads = [p.grad for p in self.model.parameters() if p.grad is not None]
+            if grads:
+                torch._foreach_div_(grads, self.train_accumulation_steps)
 
         self.optimizer.step()
         self.scheduler.step()

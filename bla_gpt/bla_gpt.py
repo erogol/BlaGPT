@@ -1140,7 +1140,7 @@ class GPT(nn.Module):
         self.v_res_logits = nn.Parameter(torch.randn(n - 1) * 0.1)
         self.v_res_scale = nn.Parameter(torch.tensor(float(n)))
         self.v_res_lambda2 = nn.Parameter(torch.full((n - 1,), 0.5))
-        self._v_res_holder = {}
+        self._v_res_holder = {"v1": None, "lam1": None, "lam2": None}
         for i, block in enumerate(self.transformer.h):
             block.attn.v_res_holder = self._v_res_holder
             block.attn.v_res_depth = i
@@ -1401,13 +1401,13 @@ class GPT(nn.Module):
 
                 # Initialize total loss with NTP loss
                 total_loss = ntp_loss
-                loss_dict = {"ntp_loss": ntp_loss.detach().item()}
+                aux_losses = {}
 
                 # Add TOP loss if enabled
                 top_loss = compute_top_loss(self, x, idx, targets)
                 if top_loss is not None:
-                    total_loss += self.config.top_loss_weight * top_loss
-                    loss_dict["top_loss"] = top_loss.detach().item()
+                    total_loss = total_loss + self.config.top_loss_weight * top_loss
+                    aux_losses["top_loss"] = top_loss
 
                 # Add FSP (Future Summary Prediction) loss if enabled.
                 # Training-only: gated on self.training so val loss (computed
@@ -1416,15 +1416,19 @@ class GPT(nn.Module):
                     fsp_loss = compute_fsp_loss(self, x, idx, targets)
                     if fsp_loss is not None:
                         total_loss = total_loss + self.config.fsp_weight * fsp_loss
-                        loss_dict["fsp_loss"] = fsp_loss.detach().item()
+                        aux_losses["fsp_loss"] = fsp_loss
 
                 if self.config.z_loss_weight > 0.0:
                     z_loss = compute_z_loss(logits)
-                    total_loss += self.config.z_loss_weight * z_loss
-                    loss_dict["z_loss"] = z_loss.detach().item()
+                    total_loss = total_loss + self.config.z_loss_weight * z_loss
+                    aux_losses["z_loss"] = z_loss
 
-                # Return loss dictionary or scalar for backward compatibility
-                if len(loss_dict) > 1:
+                # Return loss dictionary only when auxiliary losses are active;
+                # avoids Tensor.item() graph break and GPU sync on the common NTP-only path.
+                if aux_losses:
+                    loss_dict = {"ntp_loss": ntp_loss.detach().item()}
+                    for k, v in aux_losses.items():
+                        loss_dict[k] = v.detach().item()
                     loss_dict["total"] = total_loss
                     loss = loss_dict
                 else:
