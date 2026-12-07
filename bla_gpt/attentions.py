@@ -304,12 +304,13 @@ class Attention(nn.Module):
             # Get rope_variant with backward compatibility
             rope_variant = getattr(config, 'rope_variant', 'standard')
 
+            max_seq_len = max(1024, int(getattr(config, 'block_size', 1024)))
             if rope_variant == 'standard':
-                self.rotary = Rotary(self.head_dim, base=config.rope_theta)
+                self.rotary = Rotary(self.head_dim, base=config.rope_theta, seq_len=max_seq_len)
                 self.apply_rope_fn = apply_rotary_emb
             elif rope_variant == 'simplified':
                 # SimplifiedRotary takes head_dim/2 (will be doubled by concat)
-                self.rotary = SimplifiedRotary(self.head_dim // 2, base=config.rope_theta)
+                self.rotary = SimplifiedRotary(self.head_dim // 2, base=config.rope_theta, seq_len=max_seq_len)
                 self.apply_rope_fn = apply_simplified_rotary_emb
             else:
                 raise ValueError(f"Unknown rope_variant: {rope_variant}")
@@ -356,7 +357,11 @@ class Attention(nn.Module):
                     "(rope_variant='standard') or pos_encoding='grape_a_qgate'; "
                     f"got {config.pos_encoding!r}."
                 )
-            self.rove_rotary = Rotary(self.head_dim, base=config.rope_theta)
+            self.rove_rotary = Rotary(
+                self.head_dim,
+                base=config.rope_theta,
+                seq_len=max(1024, int(getattr(config, "block_size", 1024))),
+            )
 
         # F110 HiSA (arXiv 2611.26363): exact per-pair rule on the QK dot product. Off by default;
         # off adds no buffer and no code path (bit-identical to the base).

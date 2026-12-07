@@ -113,8 +113,14 @@ def compute_step_batch_config(
     active_seq_len: int,
     max_device_batch_size: int,
     world_size: int,
+    max_device_tokens: Optional[int] = None,
 ) -> Tuple[int, int]:
-    """Compute (device_batch_size, grad_accum_steps) keeping global tokens/step constant."""
+    """Compute (device_batch_size, grad_accum_steps) keeping global tokens/step constant.
+
+    When max_device_tokens is provided, caps device_batch_size so that
+    device_batch_size * active_seq_len <= max_device_tokens (preventing VRAM OOM
+    when context_schedule increases active_seq_len beyond the base sequence_length).
+    """
     denom = world_size * active_seq_len
     if target_tokens_per_step % denom != 0:
         raise ValueError(
@@ -122,7 +128,10 @@ def compute_step_batch_config(
             f"world_size * active_seq_len ({world_size} * {active_seq_len} = {denom})"
         )
     total_seqs_per_rank = target_tokens_per_step // denom
-    dev_bs = min(max_device_batch_size, total_seqs_per_rank)
+    effective_max_bs = max_device_batch_size
+    if max_device_tokens is not None and max_device_tokens > 0:
+        effective_max_bs = min(effective_max_bs, max(1, max_device_tokens // active_seq_len))
+    dev_bs = min(effective_max_bs, total_seqs_per_rank)
     while dev_bs > 1 and total_seqs_per_rank % dev_bs != 0:
         dev_bs -= 1
     grad_accum = total_seqs_per_rank // dev_bs
@@ -625,6 +634,11 @@ class Trainer:
                     self.world_size,
                     self.args.tokenizer_backend,
                     self.args.tokenizer_name,
+                    base_dataset=(
+                        getattr(self.train_loader, "_base_dataset_template", None)
+                        if same_source
+                        else None
+                    ),
                 )
             else:
                 self.val_loader = HFStreamingDataLoader(
@@ -888,7 +902,7 @@ class Trainer:
             "step": step,
             "model_config": self.model_config.to_dict(),
             "train_config": self.args.to_dict(),
-            "model": self.raw_model.state_dict(),
+            "model": getattr(self.raw_model, "_orig_mod", self.raw_model).state_dict(),
             "optimizer": self.optimizer.state_dict(),
             "scheduler": self.scheduler.state_dict(),
             "best_val_loss": self.best_val_loss,
@@ -930,7 +944,7 @@ class Trainer:
             "step": step,
             "model_config": self.model_config.to_dict(),
             "train_config": self.args.to_dict(),
-            "model": self.raw_model.state_dict(),
+            "model": getattr(self.raw_model, "_orig_mod", self.raw_model).state_dict(),
             "optimizer": self.optimizer.state_dict(),
             "val_loss": val_loss,
         }
@@ -955,12 +969,13 @@ class Trainer:
         if self.is_master:
             print_rank0(f"Loading checkpoint from {checkpoint_path}")
 
-        checkpoint = torch.load(checkpoint_path, map_location=self.device, weights_only=False)
+        checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
 
-        # Restore model weights (handle torch.compile _orig_mod. prefix if present)
+        # Restore model weights (handle torch.compile _orig_mod. prefix on both checkpoint and target model)
         state_dict = checkpoint['model']
         new_state_dict = {k.replace('_orig_mod.', ''): v for k, v in state_dict.items()}
-        self.raw_model.load_state_dict(new_state_dict)
+        target_model = getattr(self.raw_model, '_orig_mod', self.raw_model)
+        target_model.load_state_dict(new_state_dict)
 
         # Restore optimizer state
         self.optimizer.load_state_dict(checkpoint['optimizer'])
@@ -973,12 +988,19 @@ class Trainer:
         if 'best_val_loss' in checkpoint:
             self.best_val_loss = checkpoint['best_val_loss']
 
-        # Restore RNG state for reproducibility
+        # Restore RNG state for reproducibility (must be CPU ByteTensors)
         if 'rng_state' in checkpoint:
             rng_state = checkpoint['rng_state']
-            torch.set_rng_state(rng_state['torch'])
+            torch_rng = rng_state['torch']
+            if isinstance(torch_rng, torch.Tensor):
+                torch_rng = torch_rng.cpu()
+            torch.set_rng_state(torch_rng)
             if torch.cuda.is_available() and rng_state.get('torch_cuda'):
-                torch.cuda.set_rng_state_all(rng_state['torch_cuda'])
+                cuda_rng = [
+                    s.cpu() if isinstance(s, torch.Tensor) else s
+                    for s in rng_state['torch_cuda']
+                ]
+                torch.cuda.set_rng_state_all(cuda_rng)
             np.random.set_state(rng_state['numpy'])
             random.setstate(rng_state['python'])
 
@@ -1027,6 +1049,7 @@ class Trainer:
                 active_seq_len=active_seq_len,
                 max_device_batch_size=self.args.device_batch_size,
                 world_size=self.world_size,
+                max_device_tokens=self.args.device_batch_size * self.args.sequence_length,
             )
             if hasattr(self.train_loader, "set_batch_seq"):
                 self.train_loader.set_batch_seq(new_dev_bs, active_seq_len)

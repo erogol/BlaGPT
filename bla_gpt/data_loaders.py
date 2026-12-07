@@ -335,6 +335,7 @@ class HFStreamingDataLoader:
         self._token_buffer: List[int] = []
         self._iterator: Optional[Iterator] = None
         self._dataset = None
+        self._base_dataset_template = None
         self._epoch: int = 0
         self._docs_consumed: int = 0
         self.retry_count: int = 0
@@ -393,13 +394,37 @@ class HFStreamingDataLoader:
                 streaming=self.config.streaming,
             )
 
-        try:
-            ds = self._call_with_retry(_load, op_name="load_dataset")
-        except Exception as e:
-            raise ValueError(
-                f"Failed to load dataset '{self.config.dataset_name}' "
-                f"with config '{self.config.dataset_config}': {e}"
-            ) from e
+        if self._base_dataset_template is not None:
+            ds = copy.deepcopy(self._base_dataset_template)
+        else:
+            use_ddp_broadcast = (
+                self.num_processes > 1
+                and dist is not None
+                and dist.is_available()
+                and dist.is_initialized()
+            )
+            if use_ddp_broadcast:
+                obj_list = [None]
+                if self.process_rank == 0:
+                    try:
+                        obj_list[0] = self._call_with_retry(_load, op_name="load_dataset")
+                    except Exception as e:
+                        raise ValueError(
+                            f"Failed to load dataset '{self.config.dataset_name}' "
+                            f"with config '{self.config.dataset_config}': {e}"
+                        ) from e
+                dist.broadcast_object_list(obj_list, src=0)
+                ds = obj_list[0]
+            else:
+                try:
+                    ds = self._call_with_retry(_load, op_name="load_dataset")
+                except Exception as e:
+                    raise ValueError(
+                        f"Failed to load dataset '{self.config.dataset_name}' "
+                        f"with config '{self.config.dataset_config}': {e}"
+                    ) from e
+            if hasattr(ds, "_ex_iterable"):
+                self._base_dataset_template = copy.deepcopy(ds)
 
         # Apply take/skip for train/val splitting (streaming datasets don't support slice syntax)
         if self.config.take_samples is not None:
@@ -689,6 +714,7 @@ class CachedHFValidationLoader:
         tokenizer_backend: str = "tiktoken",
         tokenizer_name: str = "gpt2",
         device: Optional[str] = None,
+        base_dataset: Optional[Any] = None,
     ):
         self.config = config
         self.tokenizer = tokenizer
@@ -699,6 +725,7 @@ class CachedHFValidationLoader:
         self.tokenizer_backend = tokenizer_backend
         self.tokenizer_name = tokenizer_name
         self.device = device if device is not None else ("cuda" if torch.cuda.is_available() else "cpu")
+        self._base_dataset = base_dataset
 
         # Generate cache key and paths
         self.cache_key = generate_cache_key(config, tokenizer_backend, tokenizer_name)
@@ -755,15 +782,18 @@ class CachedHFValidationLoader:
 
     def _fetch_and_cache_tokens(self):
         """Fetch all validation samples, tokenize, count UTF-8 bytes, and write to cache."""
-        from datasets import load_dataset
+        if self._base_dataset is not None:
+            dataset = copy.deepcopy(self._base_dataset)
+        else:
+            from datasets import load_dataset
 
-        # Load dataset (streaming)
-        dataset = load_dataset(
-            self.config.dataset_name,
-            self.config.dataset_config,
-            split=self.config.split,
-            streaming=True,
-        )
+            # Load dataset (streaming)
+            dataset = load_dataset(
+                self.config.dataset_name,
+                self.config.dataset_config,
+                split=self.config.split,
+                streaming=True,
+            )
 
         # Take only N samples for validation
         if self.config.take_samples is not None:

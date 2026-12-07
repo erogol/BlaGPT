@@ -316,3 +316,59 @@ class TestCheckpointableCursor:
 
         assert torch.equal(expected_next_x, resumed_x)
         assert torch.equal(expected_next_y, resumed_y)
+
+    def test_ddp_rank0_broadcast_avoids_multi_rank_load_dataset_calls(self, monkeypatch):
+        docs = [f"DDP broadcast doc {i:03d} payload! " * 4 for i in range(40)]
+        load_calls = {"count": 0}
+
+        import datasets
+        import data_loaders as dl_mod
+
+        def fake_load_dataset(*args, **kwargs):
+            load_calls["count"] += 1
+            ds = DeterministicIterableDataset(docs)
+            ds._ex_iterable = object()  # mark as HF-like template for caching
+            return ds
+
+        monkeypatch.setattr(datasets, "load_dataset", fake_load_dataset)
+        monkeypatch.setattr(
+            datasets.distributed,
+            "split_dataset_by_node",
+            lambda ds, rank, world_size: ds,
+        )
+
+        # Simulate DDP broadcast: rank 0 produces object, rank 1 receives it
+        shared = {}
+
+        class FakeDist:
+            @staticmethod
+            def is_available():
+                return True
+
+            @staticmethod
+            def is_initialized():
+                return True
+
+            @staticmethod
+            def broadcast_object_list(obj_list, src=0):
+                if obj_list[0] is not None:
+                    shared["obj"] = obj_list[0]
+                else:
+                    obj_list[0] = shared["obj"]
+
+        monkeypatch.setattr(dl_mod, "dist", FakeDist)
+
+        tok = MockCharTokenizer()
+        cfg = HFDatasetConfig(shuffle_buffer_size=0, prefetch_batches=0)
+
+        loader_r0 = HFStreamingDataLoader(cfg, tok, batch_size=2, seq_length=16, process_rank=0, num_processes=2, device="cpu")
+        loader_r1 = HFStreamingDataLoader(cfg, tok, batch_size=2, seq_length=16, process_rank=1, num_processes=2, device="cpu")
+        assert load_calls["count"] == 1
+        assert loader_r0._base_dataset_template is not None
+        assert loader_r1._base_dataset_template is not None
+
+        # Context switch should reuse cached template without calling load_dataset again
+        loader_r0.set_batch_seq(1, 32)
+        assert load_calls["count"] == 1
+        loader_r0.close()
+        loader_r1.close()

@@ -170,9 +170,13 @@ class TestWSDAndContextSchedule:
                 active_seq_len=seq_len,
                 max_device_batch_size=8,
                 world_size=8,
+                max_device_tokens=8 * 2048,
             )
             assert dev_bs * accum * 8 * seq_len == target_tokens
             assert dev_bs <= 8
+            assert dev_bs * seq_len <= 8 * 2048
+        # Specifically at 4096 with max_device_tokens=16384, dev_bs scales down to 4 (accum=8)
+        assert compute_step_batch_config(target_tokens, 4096, 8, 8, max_device_tokens=16384) == (4, 8)
 
     def test_legacy_seq_curriculum_fallback(self):
         assert resolve_context_length(0, 1024, [], seq_curriculum_steps=1200, seq_curriculum_len=384) == (384, True)
@@ -250,3 +254,89 @@ class TestTrainStepParity:
         # Step 0 used prefix len 16 on batches 1 and 2; step 5 used full len 32 on batches 3 and 4
         assert seen_shapes == [(2, 16), (2, 16), (2, 32), (2, 32)]
         assert seen_first_tokens == [1, 2, 3, 4]
+
+
+class TestLongContextAndHiSA128:
+    """Regression tests for Rotary block_size=4096 and HiSA head_dim=128 support."""
+
+    def test_rotary_and_rove_match_block_size_4096(self):
+        from attentions import ExclusiveSelfAttention
+        from best_model_config import Best1BConfig
+
+        cfg = Best1BConfig(n_layer=2, n_embd=256, n_head=2, n_kv_head=2, block_size=4096, hisa=False)
+        attn = ExclusiveSelfAttention(cfg)
+        assert attn.rotary.cos.shape[0] == 4096
+        assert attn.rotary.sin.shape[0] == 4096
+        assert attn.rove_rotary.cos.shape[0] == 4096
+        assert attn.rove_rotary.sin.shape[0] == 4096
+
+    def test_hisa_triton_chunk_permutation_64_and_128(self):
+        from kernels.hisa_triton import SUPPORTED_HEAD_DIMS, chunk_permutation
+
+        assert 64 in SUPPORTED_HEAD_DIMS and 128 in SUPPORTED_HEAD_DIMS
+        for d in (64, 128):
+            perm = chunk_permutation(d)
+            assert perm.shape == (d,)
+            assert sorted(perm.tolist()) == list(range(d))
+            # Each of the 4 chunks holds d//8 pairs: [c*cp .. c*cp+cp-1] and [P+c*cp .. P+c*cp+cp-1]
+            c_size = d // 4
+            cp = c_size // 2
+            p = d // 2
+            for c in range(4):
+                chunk = perm[c * c_size : (c + 1) * c_size].tolist()
+                expected = list(range(c * cp, (c + 1) * cp)) + list(range(p + c * cp, p + (c + 1) * cp))
+                assert chunk == expected
+
+
+class TestCompiledCheckpointLoad:
+    """Regression test: load_checkpoint handles torch.compile _orig_mod wrappers and CPU RNG."""
+
+    def test_load_checkpoint_unwraps_orig_mod_target(self, tmp_path):
+        import random
+        import numpy as np
+
+        class FakeCompiled(torch.nn.Module):
+            def __init__(self, inner: torch.nn.Module):
+                super().__init__()
+                self._orig_mod = inner
+
+        inner = torch.nn.Linear(4, 4)
+        with torch.no_grad():
+            inner.weight.fill_(2.5)
+            inner.bias.fill_(0.25)
+
+        ckpt_path = tmp_path / "compiled_ckpt.pt"
+        # Save with _orig_mod. prefix (matching a torch.compile checkpoint)
+        torch.save(
+            {
+                "step": 250,
+                "model": {f"_orig_mod.{k}": v for k, v in inner.state_dict().items()},
+                "optimizer": torch.optim.SGD(inner.parameters(), lr=0.1).state_dict(),
+                "rng_state": {
+                    "torch": torch.get_rng_state(),
+                    "torch_cuda": [],
+                    "numpy": np.random.get_state(),
+                    "python": random.getstate(),
+                },
+            },
+            ckpt_path,
+        )
+
+        # Restore into a fresh compiled-wrapped target model
+        fresh_inner = torch.nn.Linear(4, 4)
+        with torch.no_grad():
+            fresh_inner.weight.zero_()
+            fresh_inner.bias.zero_()
+        trainer = Trainer.__new__(Trainer)
+        trainer.is_master = False
+        trainer.device = "cpu"
+        trainer.rank = 0
+        trainer.raw_model = FakeCompiled(fresh_inner)
+        trainer.optimizer = torch.optim.SGD(fresh_inner.parameters(), lr=0.1)
+        trainer.scheduler = None
+        trainer.train_loader = MagicMock()
+
+        step = trainer.load_checkpoint(str(ckpt_path))
+        assert step == 250
+        assert torch.allclose(fresh_inner.weight, torch.full((4, 4), 2.5))
+        assert torch.allclose(fresh_inner.bias, torch.full((4,), 0.25))
