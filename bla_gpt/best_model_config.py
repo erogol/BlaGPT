@@ -229,13 +229,25 @@ class Best1BConfig(BestConfig):
     hf_val2_split: str = "train"
     hf_val2_samples: int = 2000
     hf_val2_name: str = "fineweb"
+    # PRETRAINING.md best practices (Rules 2.2, 2.5, 3.7)
+    z_loss_weight: float = 1e-4
+    optimizer_args: dict = field(
+        default_factory=lambda: {
+            "weight_decay": 0.008,  # Rule 2.2: step-scaled for 47,684 steps @ lr=0.01
+            "mu": 0.95,
+            "nesterov": True,
+            "pp_iterations": 2,
+            "pp_beta": 0.5,
+        }
+    )
+
     sequence_length: int = 2048
     batch_size: int = 512  # 512 * 2048 = 1,048,576 tokens/step
     num_iterations: int = 47684  # ~50B tokens
     warmup_iters: int = 1000
-    warmdown_iters: int = 7153  # final 15% WSD cooldown
+    warmdown_iters: int = 9537  # final 20% WSD cooldown (Rule 2.5)
     final_lr_frac: float = 0.0
-    context_schedule: str = "0:512,2000:2048,40531:4096"
+    context_schedule: str = "0:512,2000:2048,38147:4096"
     seq_curriculum_steps: int = 0  # superseded by context_schedule
     val_loss_every: int = 1000
     save_every: int = 2000

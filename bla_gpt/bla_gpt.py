@@ -1418,17 +1418,20 @@ class GPT(nn.Module):
                         total_loss = total_loss + self.config.fsp_weight * fsp_loss
                         aux_losses["fsp_loss"] = fsp_loss
 
-                if self.config.z_loss_weight > 0.0:
+                if self.training and self.config.z_loss_weight > 0.0:
                     z_loss = compute_z_loss(logits)
                     total_loss = total_loss + self.config.z_loss_weight * z_loss
                     aux_losses["z_loss"] = z_loss
 
-                # Return loss dictionary only when auxiliary losses are active;
-                # avoids Tensor.item() graph break and GPU sync on the common NTP-only path.
+                # Return loss dictionary only when auxiliary losses are active.
+                # Keep all entries as detached tensors (no .item() inside forward)
+                # so torch.compile has zero graph breaks and zero per-microbatch GPU syncs.
                 if aux_losses:
-                    loss_dict = {"ntp_loss": ntp_loss.detach().item()}
+                    loss_dict = {"ntp_loss": ntp_loss.detach()}
                     for k, v in aux_losses.items():
-                        loss_dict[k] = v.detach().item()
+                        loss_dict[k] = v.detach()
+                    if self.training:
+                        loss_dict["logit_norm"] = logits.detach().float().pow(2).mean().sqrt()
                     loss_dict["total"] = total_loss
                     loss = loss_dict
                 else:
@@ -1461,12 +1464,12 @@ class GPT(nn.Module):
                                 ignore_index=-1,
                             )
 
-                            if self.config.z_loss_weight > 0.0:
+                            if self.training and self.config.z_loss_weight > 0.0:
                                 z_loss = compute_z_loss(head_logits)
                                 loss += self.config.z_loss_weight * z_loss
 
                             total_loss += loss
-                            loss_dict[f"head{i + 1}"] = loss.detach().item()
+                            loss_dict[f"head{i + 1}"] = loss.detach()
 
                 # Average the losses across heads
                 loss = total_loss / len(self.prediction_heads)

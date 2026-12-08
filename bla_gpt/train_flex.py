@@ -54,6 +54,16 @@ def _apply_json_overrides(args: "Hyperparameters", config_path: str) -> None:
     for key, value in overrides.items():
         if hasattr(args, key):
             setattr(args, key, value)
+    if (
+        "weight_decay" in overrides
+        and isinstance(getattr(args, "optimizer_args", None), dict)
+        and not (
+            isinstance(overrides.get("optimizer_args"), dict)
+            and "weight_decay" in overrides["optimizer_args"]
+        )
+    ):
+        args.optimizer_args = dict(args.optimizer_args)
+        args.optimizer_args["weight_decay"] = overrides["weight_decay"]
 
 
 def parse_context_schedule(
@@ -1222,7 +1232,10 @@ class Trainer:
         """Execute a single training step."""
         self.model.train()
         metrics = None
+        raw_metrics = None
+        logit_norm_tensor = None
         self._last_logit_norm = None
+        self._last_z_loss = None
 
         active_seq_len, is_prefix_slice, _ = self._apply_context_schedule_for_step(step)
 
@@ -1237,23 +1250,20 @@ class Trainer:
                         )
                     else:
                         logits, loss = self.model(x, y)
-                    if (
+                    if isinstance(loss, dict):
+                        if i == self.train_accumulation_steps:
+                            raw_metrics = {k: v for k, v in loss.items() if k != "total"}
+                        loss = loss["total"]
+                    elif (
                         self.is_master
                         and step % 100 == 0
                         and i == self.train_accumulation_steps
                         and torch.is_tensor(logits)
                     ):
                         with torch.no_grad():
-                            self._last_logit_norm = (
-                                torch.linalg.vector_norm(
-                                    logits.detach(), dim=-1, dtype=torch.float32
-                                )
-                                .mean()
-                                .item()
+                            logit_norm_tensor = (
+                                logits.detach().float().pow(2).mean().sqrt()
                             )
-                    if isinstance(loss, dict):
-                        metrics = {k: v for k, v in loss.items() if k != "total"}
-                        loss = loss["total"]
                     train_loss = loss.detach()
 
                 x, y = self.train_loader.next_batch()
@@ -1263,6 +1273,22 @@ class Trainer:
             grads = [p.grad for p in self.model.parameters() if p.grad is not None]
             if grads:
                 torch._foreach_div_(grads, self.train_accumulation_steps)
+
+        if self.is_master:
+            if raw_metrics is not None:
+                metrics = {}
+                for k, v in raw_metrics.items():
+                    val = float(v.item()) if torch.is_tensor(v) else float(v)
+                    if k == "logit_norm":
+                        self._last_logit_norm = val
+                    elif k == "z_loss":
+                        self._last_z_loss = val
+                    else:
+                        metrics[k] = val
+                if not metrics:
+                    metrics = None
+            elif logit_norm_tensor is not None:
+                self._last_logit_norm = float(logit_norm_tensor.item())
 
         self._last_grad_norm = compute_total_grad_norm(self.model.parameters())
         grad_clip = getattr(getattr(self, "args", None), "grad_clip", 0.0)
@@ -1412,7 +1438,16 @@ class Trainer:
             log_msg += f" grad_norm:{grad_norm_val:.4f}"
         logit_norm = getattr(self, "_last_logit_norm", None)
         if logit_norm is not None:
-            log_msg += f" logit_norm:{logit_norm:.2f}"
+            logit_norm_val = (
+                float(logit_norm.item()) if torch.is_tensor(logit_norm) else float(logit_norm)
+            )
+            log_msg += f" logit_norm:{logit_norm_val:.4f}"
+        z_loss = getattr(self, "_last_z_loss", None)
+        if z_loss is not None:
+            z_loss_val = (
+                float(z_loss.item()) if torch.is_tensor(z_loss) else float(z_loss)
+            )
+            log_msg += f" z_loss:{z_loss_val:.4f}"
 
         if metrics:
             log_msg += f" {metrics}"

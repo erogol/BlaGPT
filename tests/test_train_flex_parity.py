@@ -44,7 +44,7 @@ class TestBest1BConfig:
         assert cfg.rope_theta == 1_000_000
         assert cfg.tokenizer_backend == "huggingface"
         assert cfg.tokenizer_name == "HuggingFaceTB/cosmo2-tokenizer"
-        assert cfg.context_schedule == "0:512,2000:2048,40531:4096"
+        assert cfg.context_schedule == "0:512,2000:2048,38147:4096"
         assert cfg.optimizer_name == "Aurora"
         assert cfg.use_depth_mup is True
         assert cfg.use_attn_res is True
