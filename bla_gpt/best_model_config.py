@@ -240,3 +240,5 @@ class Best1BConfig(BestConfig):
     val_loss_every: int = 1000
     save_every: int = 2000
     keep_last_n_checkpoints: int = 3
+    save_milestone_every: int = 10000
+    grad_clip: float = 1.0

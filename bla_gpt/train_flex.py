@@ -3,6 +3,7 @@ import glob
 import json
 import os
 import random
+import re
 import subprocess
 import sys
 import time
@@ -160,6 +161,123 @@ def compute_wsd_lr_multiplier(
         return 1.0
     decay_ratio = max(0.0, (num_iterations - it) / warmdown_iters)
     return final_lr_frac + (1.0 - final_lr_frac) * decay_ratio
+
+
+_CHECKPOINT_STEP_RE = re.compile(r"state_step(\d+)\.pt$")
+
+
+def parse_milestone_steps(
+    milestone_steps: Optional[Union[str, List[int], Tuple[int, ...]]]
+) -> set[int]:
+    """Parse explicit milestone checkpoint steps from a CSV string or int iterable."""
+    if not milestone_steps:
+        return set()
+    result: set[int] = set()
+    if isinstance(milestone_steps, str):
+        for raw in milestone_steps.split(","):
+            raw = raw.strip()
+            if raw:
+                result.add(int(raw))
+    else:
+        for step in milestone_steps:
+            result.add(int(step))
+    return result
+
+
+def select_checkpoints_to_delete(
+    checkpoints: List[str],
+    keep_last_n: int,
+    save_milestone_every: int = 10000,
+    milestone_steps: Optional[Union[str, List[int], Tuple[int, ...]]] = None,
+    num_iterations: int = 0,
+    warmdown_iters: int = 0,
+    save_every: int = 0,
+) -> List[str]:
+    """Return old checkpoint paths to delete while preserving milestone checkpoints.
+
+    Always keeps the latest ``keep_last_n`` checkpoints, every positive multiple of
+    ``save_milestone_every``, any explicit ``milestone_steps``, and the last saved
+    checkpoint at or before WSD cooldown start (``num_iterations - warmdown_iters``).
+    """
+    if keep_last_n <= 0 or len(checkpoints) <= keep_last_n:
+        return []
+
+    def _extract_step(path: str) -> Optional[int]:
+        m = _CHECKPOINT_STEP_RE.search(os.path.basename(path))
+        return int(m.group(1)) if m else None
+
+    ordered = sorted(
+        checkpoints,
+        key=lambda p: (
+            _extract_step(p) is None,
+            _extract_step(p) if _extract_step(p) is not None else -1,
+            p,
+        ),
+    )
+
+    protected = parse_milestone_steps(milestone_steps)
+    if warmdown_iters > 0 and save_every > 0 and num_iterations > warmdown_iters:
+        decay_start = num_iterations - warmdown_iters
+        pre_cooldown = (decay_start // save_every) * save_every
+        if pre_cooldown > 0:
+            protected.add(pre_cooldown)
+
+    to_delete: List[str] = []
+    for path in ordered[:-keep_last_n]:
+        step = _extract_step(path)
+        if step is not None:
+            is_periodic_milestone = (
+                step > 0 and save_milestone_every > 0 and step % save_milestone_every == 0
+            )
+            if is_periodic_milestone or step in protected:
+                continue
+        to_delete.append(path)
+    return to_delete
+
+
+@torch.no_grad()
+def compute_total_grad_norm(parameters) -> Optional[torch.Tensor]:
+    """Compute total L2 gradient norm across parameters using fused foreach kernels.
+
+    Returns a detached 0-D tensor on the gradients' device (no CPU-GPU sync).
+    """
+    grads = [p.grad for p in parameters if p.grad is not None]
+    if not grads:
+        return None
+    norms = torch._foreach_norm(grads, 2)
+    return torch.linalg.vector_norm(torch.stack([n.float() for n in norms])).detach()
+
+
+@torch.no_grad()
+def clip_adamw_or_all_grads(
+    model: torch.nn.Module,
+    optimizer: torch.optim.Optimizer,
+    max_norm: float,
+) -> Optional[torch.Tensor]:
+    """Clip gradient L2 norm on AdamW/non-Aurora params (when using Aurora) or all params.
+
+    Aurora's 2D spectral updates are already norm-bounded by polar orthogonalization,
+    so clipping targets only the non-Aurora (AdamW / Latent Lattice / embedding / norm)
+    parameters when an Aurora optimizer is detected.
+    """
+    if max_norm <= 0.0:
+        return None
+    opt_state = getattr(optimizer, "state", None)
+    params_with_grad = [p for p in model.parameters() if p.grad is not None]
+    if not params_with_grad:
+        return None
+    has_aurora = isinstance(opt_state, dict) and any(
+        opt_state.get(p, {}).get("use_aurora", False) for p in params_with_grad
+    )
+    if has_aurora:
+        target_params = [
+            p for p in params_with_grad if not opt_state.get(p, {}).get("use_aurora", False)
+        ]
+    else:
+        target_params = params_with_grad
+    if not target_params:
+        return None
+    return torch.nn.utils.clip_grad_norm_(target_params, max_norm)
 
 
 @dataclass
@@ -363,6 +481,18 @@ class Hyperparameters(Coqpit):
     keep_last_n_checkpoints: int = field(
         default=1,
         metadata={"help": "Number of recent checkpoints to keep"}
+    )
+    save_milestone_every: int = field(
+        default=10000,
+        metadata={"help": "Preserve checkpoints every N steps from keep_last_n_checkpoints deletion (0 disables)"}
+    )
+    milestone_steps: Optional[str] = field(
+        default=None,
+        metadata={"help": "Comma-separated explicit milestone steps to preserve from checkpoint deletion (e.g. '40000')"}
+    )
+    grad_clip: float = field(
+        default=0.0,
+        metadata={"help": "Max L2 gradient norm clipping threshold (0.0 disables; clips AdamW/non-Aurora params when using Aurora, or all params otherwise)"}
     )
     save_best_model: bool = field(
         default=True,
@@ -943,12 +1073,19 @@ class Trainer:
         checkpoint_path = f"{self.logdir}/state_step{step:06d}.pt"
         torch.save(log, checkpoint_path)
 
-        # Cleanup old checkpoints
+        # Cleanup old checkpoints (preserving milestone checkpoints)
         if self.args.keep_last_n_checkpoints > 0:
             checkpoints = sorted(glob.glob(f"{self.logdir}/state_step*.pt"))
-            if len(checkpoints) > self.args.keep_last_n_checkpoints:
-                for checkpoint in checkpoints[: -self.args.keep_last_n_checkpoints]:
-                    os.remove(checkpoint)
+            for checkpoint in select_checkpoints_to_delete(
+                checkpoints,
+                keep_last_n=self.args.keep_last_n_checkpoints,
+                save_milestone_every=getattr(self.args, "save_milestone_every", 10000),
+                milestone_steps=getattr(self.args, "milestone_steps", None),
+                num_iterations=getattr(self.args, "num_iterations", 0),
+                warmdown_iters=getattr(self.args, "warmdown_iters", 0),
+                save_every=getattr(self.args, "save_every", 0),
+            ):
+                os.remove(checkpoint)
 
     def save_best_model(self, step: int, val_loss: float):
         """Save model if it has the best validation loss so far."""
@@ -1127,6 +1264,11 @@ class Trainer:
             if grads:
                 torch._foreach_div_(grads, self.train_accumulation_steps)
 
+        self._last_grad_norm = compute_total_grad_norm(self.model.parameters())
+        grad_clip = getattr(getattr(self, "args", None), "grad_clip", 0.0)
+        if grad_clip and grad_clip > 0.0:
+            clip_adamw_or_all_grads(self.model, self.optimizer, grad_clip)
+
         self.optimizer.step()
         self.scheduler.step()
         if self.is_master and step == 0:
@@ -1262,6 +1404,12 @@ class Trainer:
         log_msg += (
             f"train_time:{approx_time:.0f}ms step_avg:{approx_time/timed_steps:.2f}ms"
         )
+        grad_norm = getattr(self, "_last_grad_norm", None)
+        if grad_norm is not None:
+            grad_norm_val = (
+                float(grad_norm.item()) if torch.is_tensor(grad_norm) else float(grad_norm)
+            )
+            log_msg += f" grad_norm:{grad_norm_val:.4f}"
         logit_norm = getattr(self, "_last_logit_norm", None)
         if logit_norm is not None:
             log_msg += f" logit_norm:{logit_norm:.2f}"
