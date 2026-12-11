@@ -232,6 +232,7 @@ class GPTConfig(Coqpit):
     zero."""
 
     z_loss_weight: float = 0.0  # 1e-4 from deepmind paper
+    slm_keep_ratio: float = 1.0  # Rho-1 SLM: fraction of highest excess-loss tokens kept during training (1.0 = disabled)
 
     # optimizer - overriding Hyperparameters
     optimizer_name: str = (
@@ -1219,7 +1220,7 @@ class GPT(nn.Module):
             outs.append(self.mbt_fuse_norms[b](z))
         return self.mbt_fuse_proj(torch.cat(outs, dim=-1))
 
-    def forward(self, idx, targets=None, feedback=None, return_top=False):
+    def forward(self, idx, targets=None, feedback=None, return_top=False, ref_loss=None):
         device = idx.device
         b, t = idx.size()
         assert t <= self.config.block_size, (
@@ -1395,13 +1396,45 @@ class GPT(nn.Module):
                 logits = logits.float()
                 if self.soft_cap > 0.0:
                     logits = soft_cap(logits, self.soft_cap)
-                ntp_loss = F.cross_entropy(
-                    logits.view(-1, logits.size(-1)), targets.view(-1), ignore_index=-1
-                )
+
+                aux_losses = {}
+                slm_keep_ratio = float(getattr(self.config, "slm_keep_ratio", 1.0))
+                if self.training and ref_loss is not None and 0.0 < slm_keep_ratio < 1.0:
+                    flat_logits = logits.view(-1, logits.size(-1))
+                    flat_targets = targets.view(-1)
+                    per_tok_loss = F.cross_entropy(
+                        flat_logits, flat_targets, ignore_index=-1, reduction="none"
+                    )
+                    valid_mask = flat_targets.ne(-1)
+                    flat_ref = ref_loss.reshape(-1).float()
+                    excess = per_tok_loss.detach() - flat_ref
+                    masked_excess = excess.masked_fill(~valid_mask, float("-inf"))
+
+                    # Exact top-k excess-loss selection with zero .item() and zero graph breaks
+                    valid_count = valid_mask.sum()
+                    k = (valid_count.float() * slm_keep_ratio).long().clamp(min=1)
+                    _, sorted_idx = torch.sort(masked_excess, descending=True)
+                    ranks = torch.arange(masked_excess.numel(), device=masked_excess.device)
+                    keep_sorted = ranks < k
+                    slm_mask = torch.zeros_like(valid_mask)
+                    slm_mask.scatter_(0, sorted_idx, keep_sorted)
+                    slm_mask = slm_mask & valid_mask
+
+                    slm_mask_f = slm_mask.to(per_tok_loss.dtype)
+                    kept_denom = slm_mask_f.sum().clamp_min(1.0)
+                    valid_denom = valid_mask.to(per_tok_loss.dtype).sum().clamp_min(1.0)
+                    ntp_loss = (per_tok_loss * slm_mask_f).sum() / kept_denom
+                    aux_losses["slm_keep_frac"] = (slm_mask_f.sum() / valid_denom).detach()
+                    aux_losses["slm_excess_mean"] = (
+                        (excess * slm_mask_f).sum() / kept_denom
+                    ).detach()
+                else:
+                    ntp_loss = F.cross_entropy(
+                        logits.view(-1, logits.size(-1)), targets.view(-1), ignore_index=-1
+                    )
 
                 # Initialize total loss with NTP loss
                 total_loss = ntp_loss
-                aux_losses = {}
 
                 # Add TOP loss if enabled
                 top_loss = compute_top_loss(self, x, idx, targets)

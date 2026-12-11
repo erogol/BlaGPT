@@ -910,3 +910,205 @@ class CachedHFValidationLoader:
         if self.device == "cuda":
             return x.cuda(), y.cuda()
         return x, y
+
+
+class SLMShardDataLoader:
+    """Distributed loader for pre-scored Rho-1 SLM shards (uint16 tokens + fp16 ref_loss).
+
+    Expects paired files in ``slm_data_dir``:
+      - ``shard_XXXX_tokens.bin``: raw ``uint16``, shape ``(N, block_size)``
+      - ``shard_XXXX_ref_loss.bin``: raw ``float16``, shape ``(N, block_size)``
+
+    Alignment contract (T12 manifest):
+      ``ref_loss[b, i]`` is the reference model's cross-entropy (nats) predicting
+      ``tokens[b, i + 1]`` from ``tokens[b, :i + 1]`` for ``i in 0..block_size-2``,
+      and ``ref_loss[b, block_size - 1] == 0.0`` (no next-token target inside block).
+
+    Accordingly, when emitting a sequence covering ``[off : off + T]`` within a block:
+      - ``x = tokens[b, off : off + T]`` (int64)
+      - ``ref_loss = ref[b, off : off + T]`` (float16)
+      - if ``off + T < block_size``: ``y = tokens[b, off + 1 : off + T + 1]``
+      - if ``off + T == block_size``: ``y[:-1] = tokens[b, off + 1 : block_size]``,
+        ``y[-1] = -1`` (``ignore_index=-1`` so position ``block_size - 1`` is ignored).
+    """
+
+    def __init__(
+        self,
+        slm_data_dir: str,
+        batch_size: int,
+        seq_length: int,
+        process_rank: int,
+        num_processes: int,
+        block_size: Optional[int] = None,
+        device: Optional[str] = None,
+    ):
+        self.slm_data_dir = slm_data_dir
+        self.batch_size = int(batch_size)
+        self.seq_length = int(seq_length)
+        self.process_rank = int(process_rank)
+        self.num_processes = int(num_processes)
+        self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
+
+        if block_size is None:
+            manifest_path = os.path.join(slm_data_dir, "manifest.json")
+            if os.path.exists(manifest_path):
+                with open(manifest_path, "r") as f:
+                    manifest = json.load(f)
+                block_size = int(manifest.get("block_size", 4096))
+            else:
+                block_size = 4096
+        self.block_size = int(block_size)
+
+        if self.seq_length <= 0 or self.block_size % self.seq_length != 0:
+            raise ValueError(
+                f"block_size ({self.block_size}) must be a positive multiple of "
+                f"seq_length ({self.seq_length})"
+            )
+
+        self.token_files = sorted(
+            glob.glob(os.path.join(slm_data_dir, "shard_*_tokens.bin"))
+        )
+        if not self.token_files:
+            raise ValueError(
+                f"No SLM token shards matching shard_*_tokens.bin found in {slm_data_dir}"
+            )
+
+        self.ref_files: List[str] = []
+        self.shard_blocks: List[int] = []
+        self.shard_offsets: List[int] = []
+        row_bytes = self.block_size * 2  # uint16 / float16 = 2 bytes per element
+        offset = 0
+        for tok_path in self.token_files:
+            ref_path = tok_path.replace("_tokens.bin", "_ref_loss.bin")
+            if not os.path.exists(ref_path):
+                raise ValueError(f"Missing paired ref_loss shard for {tok_path}: {ref_path}")
+            tok_size = os.path.getsize(tok_path)
+            ref_size = os.path.getsize(ref_path)
+            if tok_size != ref_size:
+                raise ValueError(
+                    f"Shard size mismatch for {tok_path}: tokens={tok_size} bytes, "
+                    f"ref_loss={ref_size} bytes"
+                )
+            if tok_size == 0 or tok_size % row_bytes != 0:
+                raise ValueError(
+                    f"Shard {tok_path} size ({tok_size} bytes) is not a positive "
+                    f"multiple of block row size ({row_bytes} bytes)"
+                )
+            n_blocks = tok_size // row_bytes
+            self.ref_files.append(ref_path)
+            self.shard_blocks.append(n_blocks)
+            self.shard_offsets.append(offset)
+            offset += n_blocks
+
+        self.total_blocks = offset
+        self.ntok_total = self.total_blocks * self.block_size
+        self.seqs_per_block = self.block_size // self.seq_length
+        self.total_seqs = self.total_blocks * self.seqs_per_block
+        self._shard_ends = np.cumsum(self.shard_blocks, dtype=np.int64)
+
+        self._open_shard_idx: int = -1
+        self._tok_mm: Optional[np.memmap] = None
+        self._ref_mm: Optional[np.memmap] = None
+
+        self.reset()
+
+    def _get_shard_memmaps(self, shard_idx: int) -> Tuple[np.memmap, np.memmap]:
+        """Open (and cache a single active) memmap pair for ``shard_idx``."""
+        if self._open_shard_idx != shard_idx:
+            # Drop previous memmaps so only one shard stays mapped in page cache
+            self._tok_mm = None
+            self._ref_mm = None
+            n_blocks = self.shard_blocks[shard_idx]
+            self._tok_mm = np.memmap(
+                self.token_files[shard_idx],
+                dtype=np.uint16,
+                mode="r",
+                shape=(n_blocks, self.block_size),
+            )
+            self._ref_mm = np.memmap(
+                self.ref_files[shard_idx],
+                dtype=np.float16,
+                mode="r",
+                shape=(n_blocks, self.block_size),
+            )
+            self._open_shard_idx = shard_idx
+        return self._tok_mm, self._ref_mm
+
+    def set_batch_seq(self, batch_size: int, seq_length: int) -> None:
+        """Update batch_size and seq_length."""
+        if seq_length <= 0 or self.block_size % seq_length != 0:
+            raise ValueError(
+                f"block_size ({self.block_size}) must be a positive multiple of "
+                f"seq_length ({seq_length})"
+            )
+        self.batch_size = int(batch_size)
+        self.seq_length = int(seq_length)
+        self.seqs_per_block = self.block_size // self.seq_length
+        self.total_seqs = self.total_blocks * self.seqs_per_block
+
+    def reset(self) -> None:
+        """Reset cursor to the start of this rank's partition."""
+        self.global_seq_idx = self.process_rank * self.batch_size
+
+    def state_dict(self) -> Dict[str, Any]:
+        """Return deterministic cursor state for checkpointing."""
+        return {
+            "loader_type": "slm_shard",
+            "global_seq_idx": int(self.global_seq_idx),
+            "batch_size": int(self.batch_size),
+            "seq_length": int(self.seq_length),
+            "process_rank": int(self.process_rank),
+            "num_processes": int(self.num_processes),
+        }
+
+    def load_state_dict(self, state: Dict[str, Any]) -> None:
+        """Restore deterministic cursor state from checkpoint."""
+        if not isinstance(state, dict) or "global_seq_idx" not in state:
+            raise ValueError(
+                f"Incompatible dataloader state for SLMShardDataLoader: keys={list(state.keys()) if isinstance(state, dict) else type(state)}"
+            )
+        self.global_seq_idx = int(state["global_seq_idx"])
+
+    def next_batch(self) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return next aligned ``(x, y, ref_loss)`` batch of shape ``(B, T)``."""
+        B, T = self.batch_size, self.seq_length
+        x_np = np.empty((B, T), dtype=np.int64)
+        y_np = np.empty((B, T), dtype=np.int64)
+        ref_np = np.empty((B, T), dtype=np.float16)
+
+        base_seq = self.global_seq_idx
+        for i in range(B):
+            seq_id = (base_seq + i) % self.total_seqs
+            block_g = seq_id // self.seqs_per_block
+            sub_idx = seq_id % self.seqs_per_block
+            off = sub_idx * T
+
+            shard_idx = int(np.searchsorted(self._shard_ends, block_g, side="right"))
+            local_block = block_g - self.shard_offsets[shard_idx]
+            tok_mm, ref_mm = self._get_shard_memmaps(shard_idx)
+
+            tok_row = tok_mm[local_block]
+            ref_row = ref_mm[local_block]
+
+            x_np[i] = tok_row[off : off + T]
+            ref_np[i] = ref_row[off : off + T]
+            if off + T < self.block_size:
+                y_np[i] = tok_row[off + 1 : off + T + 1]
+            else:
+                if T > 1:
+                    y_np[i, :-1] = tok_row[off + 1 : self.block_size]
+                y_np[i, -1] = -1
+
+        self.global_seq_idx += B * self.num_processes
+
+        x = torch.from_numpy(x_np)
+        y = torch.from_numpy(y_np)
+        ref_loss = torch.from_numpy(ref_np)
+
+        if self.device == "cuda":
+            return (
+                x.cuda(non_blocking=True),
+                y.cuda(non_blocking=True),
+                ref_loss.cuda(non_blocking=True),
+            )
+        return x, y, ref_loss

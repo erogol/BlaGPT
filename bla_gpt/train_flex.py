@@ -27,6 +27,7 @@ from data_loaders import (
     HFStreamingDataLoader,
     HFDatasetConfig,
     CachedHFValidationLoader,
+    SLMShardDataLoader,
     print_rank0,
 )
 from tokenizers_config import TokenizerConfig, TokenizerWrapper
@@ -326,6 +327,15 @@ class Hyperparameters(Coqpit):
         default="../data/fineweb10B_bytes",
         metadata={"help": "Directory containing byte data (.bin files)"}
     )
+    # Rho-1 Selective Language Modeling (SLM) pre-scored binary shards
+    slm_data_dir: Optional[str] = field(
+        default=None,
+        metadata={"help": "Directory containing pre-scored SLM shards (shard_XXXX_tokens.bin + shard_XXXX_ref_loss.bin)"}
+    )
+    slm_keep_ratio: float = field(
+        default=1.0,
+        metadata={"help": "Fraction of highest excess-loss tokens kept during SLM training (e.g. 0.60; 1.0 disables masking)"}
+    )
     # HuggingFace streaming mode
     use_hf_streaming: bool = field(
         default=False,
@@ -589,6 +599,7 @@ class Trainer:
             self.model_config.load_json(config_path)
 
         # Override Hyperparameters with matching model_config attributes
+        cli_slm_keep_ratio = getattr(self.args, "slm_keep_ratio", 1.0)
         overridden_params = []
         for key, value in self.model_config.to_dict().items():
             if hasattr(self.args, key):
@@ -600,6 +611,15 @@ class Trainer:
         # Apply explicit JSON config overrides for Hyperparameters keys (parity with train.py)
         if config_path:
             _apply_json_overrides(self.args, config_path)
+
+        # Propagate explicit CLI --slm_keep_ratio if config did not set one
+        if (
+            cli_slm_keep_ratio != 1.0
+            and getattr(self.args, "slm_keep_ratio", 1.0) == 1.0
+        ):
+            self.args.slm_keep_ratio = cli_slm_keep_ratio
+        if hasattr(self.model_config, "slm_keep_ratio"):
+            self.model_config.slm_keep_ratio = self.args.slm_keep_ratio
 
         # Log overridden parameters (only on master process)
         if overridden_params and self.is_master:
@@ -668,7 +688,9 @@ class Trainer:
 
     def setup_data_loaders(self):
         """Initialize training and validation data loaders."""
-        if self.args.use_hf_streaming:
+        if self.args.slm_data_dir:
+            self._setup_slm_loaders()
+        elif self.args.use_hf_streaming:
             self._setup_hf_streaming_loaders()
         elif self.args.byte_level_training:
             self._setup_byte_level_loaders()
@@ -692,6 +714,102 @@ class Trainer:
             print_rank0(f"  Validation steps: {self.val_steps}")
             if self.context_schedule:
                 print_rank0(f"  Context schedule: {self.context_schedule}")
+
+    def _setup_slm_loaders(self):
+        """Set up pre-scored Rho-1 SLM training shards + validation loaders."""
+        if self.is_master:
+            print_rank0("Setting up Rho-1 SLM pre-scored shard data loader...")
+            print_rank0(f"  SLM data dir: {self.args.slm_data_dir}")
+            print_rank0(f"  SLM keep ratio: {self.args.slm_keep_ratio}")
+
+        self.train_loader = SLMShardDataLoader(
+            self.args.slm_data_dir,
+            self.args.device_batch_size,
+            self.args.sequence_length,
+            self.rank,
+            self.world_size,
+        )
+
+        # Validation: reuse dual cached HF validation loaders when configured, else binary shards
+        if self.args.use_hf_streaming or self.args.hf_cache_val_tokens:
+            self.tokenizer = TokenizerWrapper(
+                TokenizerConfig(
+                    backend=self.args.tokenizer_backend,
+                    name=self.args.tokenizer_name,
+                )
+            )
+            val_dataset = self.args.hf_val_dataset or self.args.hf_dataset
+            val_config_name = self.args.hf_val_dataset_config or self.args.hf_dataset_config
+            val_config = HFDatasetConfig(
+                dataset_name=val_dataset,
+                dataset_config=val_config_name,
+                split=self.args.hf_val_split,
+                text_column=self.args.hf_text_column,
+                shuffle_buffer_size=0,
+                seed=self.args.seed,
+                take_samples=self.args.hf_val_samples,
+                cache_tokens=True,
+                cache_dir=self.args.hf_val_cache_dir,
+                prefetch_batches=0,
+                max_retries=self.args.hf_max_retries,
+                retry_base_delay=self.args.hf_retry_base_delay,
+                retry_max_delay=self.args.hf_retry_max_delay,
+            )
+            self.val_loader = CachedHFValidationLoader(
+                val_config,
+                self.tokenizer,
+                self.args.device_batch_size,
+                self.args.sequence_length,
+                self.rank,
+                self.world_size,
+                self.args.tokenizer_backend,
+                self.args.tokenizer_name,
+            )
+            self.val_loaders: Dict[str, Any] = {self.args.hf_val_name: self.val_loader}
+
+            if self.args.hf_val2_dataset:
+                val2_config = HFDatasetConfig(
+                    dataset_name=self.args.hf_val2_dataset,
+                    dataset_config=self.args.hf_val2_dataset_config,
+                    split=self.args.hf_val2_split,
+                    text_column=self.args.hf_val2_text_column,
+                    shuffle_buffer_size=0,
+                    seed=self.args.seed,
+                    take_samples=self.args.hf_val2_samples,
+                    cache_tokens=True,
+                    cache_dir=self.args.hf_val_cache_dir,
+                    prefetch_batches=0,
+                    max_retries=self.args.hf_max_retries,
+                    retry_base_delay=self.args.hf_retry_base_delay,
+                    retry_max_delay=self.args.hf_retry_max_delay,
+                )
+                self.val_loaders[self.args.hf_val2_name] = CachedHFValidationLoader(
+                    val2_config,
+                    self.tokenizer,
+                    self.args.device_batch_size,
+                    self.args.sequence_length,
+                    self.rank,
+                    self.world_size,
+                    self.args.tokenizer_backend,
+                    self.args.tokenizer_name,
+                )
+        else:
+            self.val_loader = DistributedDataLoader(
+                self.args.input_val_bin,
+                self.args.device_batch_size,
+                self.args.sequence_length,
+                self.rank,
+                self.world_size,
+                byte_level_training=self.args.byte_level_training,
+            )
+            self.val_loaders = {"val": self.val_loader}
+
+        if self.is_master:
+            print_rank0(
+                f"  SLM shards: {len(self.train_loader.token_files)} "
+                f"({self.train_loader.total_blocks:,} blocks, {self.train_loader.ntok_total:,} tokens)"
+            )
+            print_rank0(f"  Validation sets: {list(self.val_loaders.keys())}")
 
     def _setup_hf_streaming_loaders(self):
         """Set up HuggingFace streaming data loaders."""
@@ -983,7 +1101,12 @@ class Trainer:
         print_rank0(f"Model parameters: {total_formatted} total ({total_params:,}), {trainable_formatted} trainable ({trainable_params:,})")
 
         print_rank0("=" * 100)
-        if self.args.use_hf_streaming:
+        if self.args.slm_data_dir:
+            print_rank0("Data mode: Rho-1 SLM pre-scored shards")
+            print_rank0(f"  SLM dir: {self.args.slm_data_dir}")
+            print_rank0(f"  SLM keep ratio: {self.args.slm_keep_ratio}")
+            print_rank0(f"  Vocab size: {getattr(self.model_config, 'vocab_size', 'Unknown')}")
+        elif self.args.use_hf_streaming:
             print_rank0("Data mode: HuggingFace Streaming")
             print_rank0(f"  Dataset: {self.args.hf_dataset} ({self.args.hf_dataset_config})")
             print_rank0(f"  Tokenizer: {self.args.tokenizer_backend}/{self.args.tokenizer_name}")
@@ -1187,6 +1310,59 @@ class Trainer:
 
         return step
 
+    def init_from_checkpoint(
+        self, checkpoint_path: str, load_optimizer: bool = True
+    ) -> None:
+        """Initialize weights (and optionally optimizer state) for a fresh branched cooldown.
+
+        Unlike ``load_checkpoint``, this resets the LR scheduler to step 0, keeps the
+        new dataloader at cursor 0, and resets ``best_val_loss`` so a branched WSD
+        cooldown starts cleanly from ``step=0``.
+        """
+        if self.is_master:
+            print_rank0(
+                f"Initializing branched run from {checkpoint_path} "
+                f"(load_optimizer={load_optimizer})"
+            )
+
+        checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+
+        state_dict = checkpoint["model"]
+        new_state_dict = {k.replace("_orig_mod.", ""): v for k, v in state_dict.items()}
+        target_model = getattr(self.raw_model, "_orig_mod", self.raw_model)
+        target_model.load_state_dict(new_state_dict, strict=True)
+
+        if load_optimizer and "optimizer" in checkpoint:
+            configured_groups = [
+                {
+                    "lr": g.get("lr"),
+                    "initial_lr": g.get("initial_lr", g.get("lr")),
+                    "weight_decay": g.get("weight_decay"),
+                }
+                for g in self.optimizer.param_groups
+            ]
+            self.optimizer.load_state_dict(checkpoint["optimizer"])
+            for g, cfg in zip(self.optimizer.param_groups, configured_groups):
+                if cfg["lr"] is not None:
+                    g["lr"] = cfg["lr"]
+                if cfg["initial_lr"] is not None:
+                    g["initial_lr"] = cfg["initial_lr"]
+                if cfg["weight_decay"] is not None:
+                    g["weight_decay"] = cfg["weight_decay"]
+
+        self.scheduler = torch.optim.lr_scheduler.LambdaLR(
+            self.optimizer, self.get_lr_schedule()
+        )
+        self.best_val_loss = float("inf")
+
+        if self.is_master:
+            src_step = checkpoint.get("step", "unknown")
+            lrs = [g.get("lr") for g in self.optimizer.param_groups]
+            print_rank0(
+                f"Initialized from source step {src_step}; fresh schedule starting at step 0 "
+                f"(group LRs: {lrs})"
+            )
+
     def _apply_context_schedule_for_step(self, step: int) -> Tuple[int, bool, bool]:
         """Apply context_schedule / seq_curriculum for the given step.
 
@@ -1226,8 +1402,21 @@ class Trainer:
                 )
         return active_seq_len, is_prefix_slice, loader_reconfigured
 
+    @staticmethod
+    def _unpack_batch(
+        batch: Tuple[torch.Tensor, ...]
+    ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+        """Unpack either (x, y) or (x, y, ref_loss) from train_loader.next_batch()."""
+        if len(batch) == 3:
+            return batch[0], batch[1], batch[2]
+        return batch[0], batch[1], None
+
     def train_step(
-        self, x: torch.Tensor, y: torch.Tensor, step: int = 0
+        self,
+        x: torch.Tensor,
+        y: torch.Tensor,
+        step: int = 0,
+        ref_loss: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, Optional[Dict]]:
         """Execute a single training step."""
         self.model.train()
@@ -1244,12 +1433,22 @@ class Trainer:
             with sync_ctx:
                 with self.ctx:
                     if is_prefix_slice and active_seq_len < x.size(1):
-                        logits, loss = self.model(
-                            x[:, :active_seq_len].contiguous(),
-                            y[:, :active_seq_len].contiguous(),
-                        )
+                        if ref_loss is not None:
+                            logits, loss = self.model(
+                                x[:, :active_seq_len].contiguous(),
+                                y[:, :active_seq_len].contiguous(),
+                                ref_loss=ref_loss[:, :active_seq_len].contiguous(),
+                            )
+                        else:
+                            logits, loss = self.model(
+                                x[:, :active_seq_len].contiguous(),
+                                y[:, :active_seq_len].contiguous(),
+                            )
                     else:
-                        logits, loss = self.model(x, y)
+                        if ref_loss is not None:
+                            logits, loss = self.model(x, y, ref_loss=ref_loss)
+                        else:
+                            logits, loss = self.model(x, y)
                     if isinstance(loss, dict):
                         if i == self.train_accumulation_steps:
                             raw_metrics = {k: v for k, v in loss.items() if k != "total"}
@@ -1266,7 +1465,7 @@ class Trainer:
                             )
                     train_loss = loss.detach()
 
-                x, y = self.train_loader.next_batch()
+                x, y, ref_loss = self._unpack_batch(self.train_loader.next_batch())
                 loss.backward()
 
         if self.train_accumulation_steps > 1:
@@ -1301,7 +1500,7 @@ class Trainer:
             for line in describe_update_paths(self.raw_model, self.optimizer):
                 print_rank0(line)
         self.model.zero_grad(set_to_none=True)
-        self._next_batch = (x, y)
+        self._next_batch = (x, y) if ref_loss is None else (x, y, ref_loss)
 
         return train_loss, metrics
 
@@ -1319,7 +1518,7 @@ class Trainer:
         if start_step == 0:
             self.train_loader.reset()
         self._apply_context_schedule_for_step(start_step)
-        x, y = self.train_loader.next_batch()
+        x, y, ref_loss = self._unpack_batch(self.train_loader.next_batch())
 
         for step in range(start_step, self.args.num_iterations + 1):
             last_step = step == self.args.num_iterations
@@ -1380,11 +1579,11 @@ class Trainer:
             # Reconfigure loader if context_schedule switches on this step
             _, _, reconfigured = self._apply_context_schedule_for_step(step)
             if reconfigured:
-                x, y = self.train_loader.next_batch()
+                x, y, ref_loss = self._unpack_batch(self.train_loader.next_batch())
 
             # Training step
-            train_loss, metrics = self.train_step(x, y, step=step)
-            x, y = self._next_batch
+            train_loss, metrics = self.train_step(x, y, step=step, ref_loss=ref_loss)
+            x, y, ref_loss = self._unpack_batch(self._next_batch)
 
             if self.is_master:
                 self._log_training_progress(
@@ -1463,6 +1662,10 @@ def main():
                         help="Path to checkpoint to resume training from")
     parser.add_argument("--auto_resume", action="store_true",
                         help="Automatically resume from latest checkpoint in logdir")
+    parser.add_argument("--init_from", type=str, default=None,
+                        help="Path to checkpoint to branch a fresh cooldown from (resets scheduler and dataloader; ignored when --resume/--auto_resume finds a checkpoint)")
+    parser.add_argument("--no_init_optimizer", action="store_true",
+                        help="When using --init_from, load model weights only and start with a fresh optimizer")
 
     # Get default hyperparameters and add them to argument parser
     hyperparams = Hyperparameters()
@@ -1537,10 +1740,14 @@ def main():
 
     trainer = Trainer(hyperparams, args.model_name, args.config)
 
-    # Resume from checkpoint if specified
+    # Resume from checkpoint if specified, else optionally branch from --init_from
     start_step = 0
     if resume_checkpoint:
         start_step = trainer.load_checkpoint(resume_checkpoint) + 1
+    elif args.init_from:
+        trainer.init_from_checkpoint(
+            args.init_from, load_optimizer=not args.no_init_optimizer
+        )
 
     trainer.train(start_step=start_step)
 
