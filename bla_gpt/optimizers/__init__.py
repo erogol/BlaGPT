@@ -55,6 +55,19 @@ def _loom_adamw_groups(model: torch.nn.Module) -> list:
     return groups
 
 
+def freeze_engram_table(model: torch.nn.Module) -> List[str]:
+    """Freeze Engram hash embedding table(s) while keeping projection/gating weights trainable.
+
+    Returns the list of parameter names frozen.
+    """
+    frozen: List[str] = []
+    for name, p in model.named_parameters():
+        if "engram" in name and ("embedding" in name or "ngram_embed" in name):
+            p.requires_grad = False
+            frozen.append(name)
+    return frozen
+
+
 def describe_update_paths(
     model: torch.nn.Module,
     optimizer: torch.optim.Optimizer,
@@ -356,6 +369,7 @@ def get_optimizer(
                     or "embed" in name
                     or "wte" in name
                     or "lm_head" in name
+                    or "engram" in name
                     or "norm" in name
                     or getattr(p, "_no_weight_decay", False)
                 ):

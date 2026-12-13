@@ -1391,3 +1391,410 @@ class SFTPackedDataLoader:
         if self.device == "cuda":
             return x.cuda(non_blocking=True), y.cuda(non_blocking=True)
         return x, y
+
+
+def save_bucketed_sft_dataset(
+    samples: Any,
+    out_dir: str,
+    max_seq_len: int = 4096,
+    buckets: Tuple[int, ...] = (512, 1024, 2048, 4096),
+    pad_token_id: int = 0,
+) -> Dict[str, Any]:
+    """Save single-conversation (tokens, mask) samples as CSR binary shards for SFTBucketedDataLoader.
+
+    Filters out conversations whose input length ``len(toks) - 1`` exceeds ``max_seq_len``,
+    whose length is < 2, or that have zero unmasked assistant target tokens.
+    Writes ``sft_tokens.bin`` (uint16), ``sft_mask.bin`` (uint8), ``sft_offsets.bin`` (int64),
+    and ``sft_active_counts.bin`` (int32).
+    """
+    os.makedirs(out_dir, exist_ok=True)
+    sorted_buckets = tuple(sorted(int(b) for b in buckets))
+    max_len = min(int(max_seq_len), sorted_buckets[-1])
+
+    flat_toks: List[np.ndarray] = []
+    flat_mask: List[np.ndarray] = []
+    offsets: List[int] = [0]
+    active_counts: List[int] = []
+    bucket_counts: Dict[int, int] = {b: 0 for b in sorted_buckets}
+    dropped_too_long = 0
+    dropped_no_asst = 0
+    total_tokens = 0
+    total_active = 0
+
+    for toks, msk in samples:
+        if len(toks) != len(msk):
+            raise ValueError(f"Token/mask length mismatch: {len(toks)} vs {len(msk)}")
+        if len(toks) < 2:
+            dropped_no_asst += 1
+            continue
+        seq_len_x = len(toks) - 1
+        if seq_len_x > max_len:
+            dropped_too_long += 1
+            continue
+        act = int(sum(1 for m in msk[1:] if m))
+        if act <= 0:
+            dropped_no_asst += 1
+            continue
+        t_arr = np.asarray(toks, dtype=np.uint16)
+        m_arr = np.asarray(msk, dtype=np.uint8)
+        flat_toks.append(t_arr)
+        flat_mask.append(m_arr)
+        total_tokens += len(toks)
+        total_active += act
+        offsets.append(total_tokens)
+        active_counts.append(act)
+        for b in sorted_buckets:
+            if seq_len_x <= b:
+                bucket_counts[b] += 1
+                break
+
+    if flat_toks:
+        toks_cat = np.concatenate(flat_toks)
+        mask_cat = np.concatenate(flat_mask)
+    else:
+        toks_cat = np.empty((0,), dtype=np.uint16)
+        mask_cat = np.empty((0,), dtype=np.uint8)
+
+    offsets_arr = np.asarray(offsets, dtype=np.int64)
+    active_arr = np.asarray(active_counts, dtype=np.int32)
+
+    toks_cat.tofile(os.path.join(out_dir, "sft_tokens.bin"))
+    mask_cat.tofile(os.path.join(out_dir, "sft_mask.bin"))
+    offsets_arr.tofile(os.path.join(out_dir, "sft_offsets.bin"))
+    active_arr.tofile(os.path.join(out_dir, "sft_active_counts.bin"))
+
+    num_convs = len(active_counts)
+    return {
+        "format": "bucketed_v1",
+        "max_seq_len": max_len,
+        "buckets": list(sorted_buckets),
+        "pad_token_id": int(pad_token_id),
+        "num_conversations": num_convs,
+        "dropped_too_long": dropped_too_long,
+        "dropped_no_asst": dropped_no_asst,
+        "total_tokens": total_tokens,
+        "total_assistant_tokens": total_active,
+        "mean_assistant_tokens_per_conv": round(total_active / max(num_convs, 1), 2),
+        "bucket_counts": {str(k): v for k, v in bucket_counts.items()},
+    }
+
+
+class SFTBucketedDataLoader:
+    """Length-bucketed single-conversation SFT dataloader with active-token-weighted replay.
+
+    Each row contains exactly ONE conversation, right-padded to its bucket length with
+    ``pad_token_id`` (targets padded with ``-1``). This eliminates all 4 BlaGPT
+    cross-document leak paths (attention, RoPE, Latent Lattice recurrence, Engram 3-grams).
+
+    All DDP ranks receive the same bucket length on every microbatch, with
+    ``per_rank_bs = max(1, micro_token_budget // bucket_len)`` to keep tokens per
+    microbatch approximately constant.
+
+    When ``replay_data_dir`` and ``replay_ratio > 0`` are set, mixes full-token-loss
+    replay microbatches so that replay accounts for ``replay_ratio`` of **active (non-masked)
+    loss tokens**, synchronized deterministically across all ranks.
+    """
+
+    def __init__(
+        self,
+        sft_data_dir: str,
+        micro_token_budget: int,
+        max_seq_len: int,
+        process_rank: int,
+        num_processes: int,
+        buckets: Tuple[int, ...] = (512, 1024, 2048, 4096),
+        pad_token_id: int = 0,
+        replay_data_dir: Optional[str] = None,
+        replay_ratio: float = 0.0,
+        seed: int = 1337,
+        device: Optional[str] = None,
+    ):
+        self.sft_data_dir = sft_data_dir
+        self.micro_token_budget = int(micro_token_budget)
+        self.max_seq_len = int(max_seq_len)
+        self.seq_length = self.max_seq_len
+        self.batch_size = max(1, self.micro_token_budget // self.max_seq_len)
+        self.process_rank = int(process_rank)
+        self.num_processes = int(num_processes)
+        self.buckets = tuple(sorted(int(b) for b in buckets if int(b) <= self.max_seq_len))
+        if not self.buckets:
+            self.buckets = (self.max_seq_len,)
+        self.pad_token_id = int(pad_token_id)
+        self.replay_data_dir = replay_data_dir
+        self.replay_ratio = float(replay_ratio)
+        self.seed = int(seed)
+        self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
+
+        if not (0.0 <= self.replay_ratio < 1.0):
+            raise ValueError(f"replay_ratio must be in [0.0, 1.0), got {self.replay_ratio}")
+
+        tok_path = os.path.join(sft_data_dir, "sft_tokens.bin")
+        mask_path = os.path.join(sft_data_dir, "sft_mask.bin")
+        off_path = os.path.join(sft_data_dir, "sft_offsets.bin")
+        act_path = os.path.join(sft_data_dir, "sft_active_counts.bin")
+        for p in (tok_path, mask_path, off_path):
+            if not os.path.exists(p):
+                raise ValueError(f"SFTBucketedDataLoader missing required file: {p}")
+
+        self._sft_tok_mm = np.memmap(tok_path, dtype=np.uint16, mode="r")
+        self._sft_mask_mm = np.memmap(mask_path, dtype=np.uint8, mode="r")
+        self._offsets = np.fromfile(off_path, dtype=np.int64)
+        if len(self._offsets) < 2:
+            raise ValueError(f"SFTBucketedDataLoader: empty offsets in {off_path}")
+        self.num_sft_convs = len(self._offsets) - 1
+        self.num_sft_seqs = self.num_sft_convs
+        self.ntok_total = int(self._offsets[-1])
+
+        if os.path.exists(act_path):
+            self._active_counts = np.fromfile(act_path, dtype=np.int32)
+        else:
+            counts = np.empty(self.num_sft_convs, dtype=np.int32)
+            for c in range(self.num_sft_convs):
+                s0, s1 = int(self._offsets[c]), int(self._offsets[c + 1])
+                counts[c] = int(self._sft_mask_mm[s0 + 1 : s1].sum()) if s1 > s0 + 1 else 0
+            self._active_counts = counts
+
+        self.total_sft_active_tokens = int(self._active_counts.sum())
+
+        # Optional pretraining replay shards (SLMShardDataLoader uint16 format)
+        self.replay_files: List[str] = []
+        self.replay_shard_blocks: List[int] = []
+        self.replay_shard_offsets: List[int] = []
+        self.replay_block_size: int = 4096
+        self.replay_seq_len: int = self.max_seq_len
+        self.replay_per_rank_bs: int = max(1, self.micro_token_budget // self.max_seq_len)
+        self.replay_seqs_per_block: int = 1
+        self.total_replay_seqs: int = 0
+        self._open_replay_shard: int = -1
+        self._replay_mm: Optional[np.memmap] = None
+
+        if self.replay_data_dir and self.replay_ratio > 0.0:
+            manifest_path = os.path.join(self.replay_data_dir, "manifest.json")
+            if os.path.exists(manifest_path):
+                with open(manifest_path, "r") as f:
+                    self.replay_block_size = int(json.load(f).get("block_size", 4096))
+            self.replay_seq_len = min(self.max_seq_len, self.replay_block_size)
+            if self.replay_block_size % self.replay_seq_len != 0:
+                raise ValueError(
+                    f"replay_block_size ({self.replay_block_size}) must be a multiple of "
+                    f"replay_seq_len ({self.replay_seq_len})"
+                )
+            self.replay_seqs_per_block = self.replay_block_size // self.replay_seq_len
+            self.replay_per_rank_bs = max(1, self.micro_token_budget // self.replay_seq_len)
+            self.replay_files = sorted(
+                glob.glob(os.path.join(self.replay_data_dir, "shard_*_tokens.bin"))
+            )
+            if not self.replay_files:
+                raise ValueError(
+                    f"No replay shards matching shard_*_tokens.bin in {self.replay_data_dir}"
+                )
+            row_bytes = self.replay_block_size * 2
+            offset = 0
+            for path in self.replay_files:
+                sz = os.path.getsize(path)
+                if sz == 0 or sz % row_bytes != 0:
+                    raise ValueError(
+                        f"Replay shard {path} size ({sz}) not a multiple of {row_bytes}"
+                    )
+                n_blocks = sz // row_bytes
+                self.replay_shard_blocks.append(n_blocks)
+                self.replay_shard_offsets.append(offset)
+                offset += n_blocks
+            self._replay_shard_ends = np.cumsum(self.replay_shard_blocks)
+            self.total_replay_seqs = offset * self.replay_seqs_per_block
+
+        self.last_batch_meta: List[Dict[str, Any]] = []
+        self._sft_microbatches: List[Tuple[int, int, np.ndarray, int]] = []
+        self.reset()
+
+    def _build_epoch_microbatches(self, epoch: int) -> None:
+        """Partition conversations into length-bucketed global microbatches for ``epoch``."""
+        lengths_x = np.diff(self._offsets) - 1
+        bucket_ids: Dict[int, List[int]] = {b: [] for b in self.buckets}
+        for c in range(self.num_sft_convs):
+            lx = int(lengths_x[c])
+            if lx <= 0 or lx > self.buckets[-1] or int(self._active_counts[c]) <= 0:
+                continue
+            for b in self.buckets:
+                if lx <= b:
+                    bucket_ids[b].append(c)
+                    break
+
+        rng = np.random.default_rng(self.seed + int(epoch) * 1000003)
+        microbatches: List[Tuple[int, int, np.ndarray, int]] = []
+        for b in self.buckets:
+            ids = bucket_ids[b]
+            if not ids:
+                continue
+            arr = np.asarray(ids, dtype=np.int64)
+            rng.shuffle(arr)
+            per_rank_bs = max(1, self.micro_token_budget // b)
+            global_bs = per_rank_bs * self.num_processes
+            if len(arr) < global_bs:
+                # Wrap small buckets (e.g. tiny unit tests) so at least 1 global microbatch exists
+                reps = (global_bs + len(arr) - 1) // len(arr)
+                arr = np.tile(arr, reps)[:global_bs]
+            n_mb = len(arr) // global_bs
+            for m in range(n_mb):
+                sl = arr[m * global_bs : (m + 1) * global_bs]
+                global_act = int(self._active_counts[sl].sum())
+                microbatches.append((b, per_rank_bs, sl, global_act))
+
+        if not microbatches:
+            raise ValueError(
+                f"SFTBucketedDataLoader built 0 microbatches from {self.sft_data_dir}"
+            )
+        order = rng.permutation(len(microbatches))
+        self._sft_microbatches = [microbatches[int(i)] for i in order]
+
+    def _get_replay_memmap(self, shard_idx: int) -> np.memmap:
+        if self._open_replay_shard != shard_idx:
+            self._replay_mm = None
+            n_blocks = self.replay_shard_blocks[shard_idx]
+            self._replay_mm = np.memmap(
+                self.replay_files[shard_idx],
+                dtype=np.uint16,
+                mode="r",
+                shape=(n_blocks, self.replay_block_size),
+            )
+            self._open_replay_shard = shard_idx
+        return self._replay_mm
+
+    def num_eval_steps(self, max_steps: Optional[int] = None) -> int:
+        available = max(1, len(self._sft_microbatches))
+        if max_steps is not None and max_steps > 0:
+            return min(available, max_steps)
+        return available
+
+    def reset(self) -> None:
+        self.epoch = 0
+        self.sft_mb_cursor = 0
+        self.replay_seq_cursor = 0
+        self.sft_active_tokens_emitted = 0
+        self.replay_active_tokens_emitted = 0
+        self._build_epoch_microbatches(self.epoch)
+
+    def state_dict(self) -> Dict[str, Any]:
+        return {
+            "epoch": int(self.epoch),
+            "sft_mb_cursor": int(self.sft_mb_cursor),
+            "replay_seq_cursor": int(self.replay_seq_cursor),
+            "sft_active_tokens_emitted": int(self.sft_active_tokens_emitted),
+            "replay_active_tokens_emitted": int(self.replay_active_tokens_emitted),
+            "micro_token_budget": self.micro_token_budget,
+            "replay_ratio": self.replay_ratio,
+        }
+
+    def load_state_dict(self, state: Dict[str, Any]) -> None:
+        if not isinstance(state, dict) or "sft_mb_cursor" not in state:
+            raise ValueError(
+                f"Incompatible dataloader state for SFTBucketedDataLoader: {state!r}"
+            )
+        self.epoch = int(state.get("epoch", 0))
+        self._build_epoch_microbatches(self.epoch)
+        self.sft_mb_cursor = int(state["sft_mb_cursor"])
+        self.replay_seq_cursor = int(state.get("replay_seq_cursor", 0))
+        self.sft_active_tokens_emitted = int(state.get("sft_active_tokens_emitted", 0))
+        self.replay_active_tokens_emitted = int(state.get("replay_active_tokens_emitted", 0))
+
+    def _should_emit_replay(self) -> bool:
+        if self.total_replay_seqs <= 0 or self.replay_ratio <= 0.0:
+            return False
+        total = self.sft_active_tokens_emitted + self.replay_active_tokens_emitted
+        if total <= 0:
+            return False
+        return self.replay_active_tokens_emitted < self.replay_ratio * total
+
+    def next_batch(self) -> Tuple[torch.Tensor, torch.Tensor]:
+        if self._should_emit_replay():
+            T = self.replay_seq_len
+            B = self.replay_per_rank_bs
+            global_bs = B * self.num_processes
+            x_np = np.empty((B, T), dtype=np.int64)
+            y_np = np.empty((B, T), dtype=np.int64)
+            base_r = self.replay_seq_cursor
+            rank_start = base_r + self.process_rank * B
+            meta: List[Dict[str, Any]] = []
+
+            for i in range(B):
+                r_idx = (rank_start + i) % self.total_replay_seqs
+                block_g = r_idx // self.replay_seqs_per_block
+                sub_idx = r_idx % self.replay_seqs_per_block
+                off = sub_idx * T
+                shard_idx = int(np.searchsorted(self._replay_shard_ends, block_g, side="right"))
+                local_block = block_g - self.replay_shard_offsets[shard_idx]
+                row = self._get_replay_memmap(shard_idx)[local_block]
+                x_np[i] = row[off : off + T]
+                if off + T < self.replay_block_size:
+                    y_np[i] = row[off + 1 : off + T + 1]
+                    act_i = T
+                else:
+                    if T > 1:
+                        y_np[i, :-1] = row[off + 1 : self.replay_block_size]
+                    y_np[i, -1] = -1
+                    act_i = max(0, T - 1)
+                meta.append(
+                    {
+                        "is_replay": True,
+                        "conv_idx": int(r_idx),
+                        "conv_len": T,
+                        "active_tokens": int(act_i),
+                        "bucket_len": T,
+                    }
+                )
+
+            # Compute exact global active tokens for this replay microbatch (identical across ranks)
+            global_act = 0
+            for j in range(global_bs):
+                r_j = (base_r + j) % self.total_replay_seqs
+                sub_j = r_j % self.replay_seqs_per_block
+                global_act += T if (sub_j * T + T < self.replay_block_size) else max(0, T - 1)
+
+            self.replay_seq_cursor += global_bs
+            self.replay_active_tokens_emitted += global_act
+            self.last_batch_meta = meta
+        else:
+            if self.sft_mb_cursor >= len(self._sft_microbatches):
+                self.epoch += 1
+                self._build_epoch_microbatches(self.epoch)
+                self.sft_mb_cursor = 0
+
+            bucket_len, per_rank_bs, global_conv_ids, global_act = self._sft_microbatches[
+                self.sft_mb_cursor
+            ]
+            self.sft_mb_cursor += 1
+            self.sft_active_tokens_emitted += global_act
+
+            B, T = per_rank_bs, bucket_len
+            x_np = np.full((B, T), self.pad_token_id, dtype=np.int64)
+            y_np = np.full((B, T), -1, dtype=np.int64)
+            rank_ids = global_conv_ids[
+                self.process_rank * B : (self.process_rank + 1) * B
+            ]
+            meta = []
+            for i, c_idx in enumerate(rank_ids):
+                c = int(c_idx)
+                s0, s1 = int(self._offsets[c]), int(self._offsets[c + 1])
+                lx = s1 - s0 - 1
+                tok_slice = self._sft_tok_mm[s0:s1]
+                msk_slice = self._sft_mask_mm[s0:s1]
+                x_np[i, :lx] = tok_slice[:lx]
+                y_slice = tok_slice[1 : lx + 1].astype(np.int64)
+                y_slice[msk_slice[1 : lx + 1] == 0] = -1
+                y_np[i, :lx] = y_slice
+                meta.append(
+                    {
+                        "is_replay": False,
+                        "conv_idx": c,
+                        "conv_len": lx,
+                        "active_tokens": int(self._active_counts[c]),
+                        "bucket_len": T,
+                    }
+                )
+            self.last_batch_meta = meta
+
+        x = torch.from_numpy(x_np)
+        y = torch.from_numpy(y_np)
+        if self.device == "cuda":
+            return x.cuda(non_blocking=True), y.cuda(non_blocking=True)
+        return x, y

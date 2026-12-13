@@ -18,8 +18,10 @@ import torch.distributed as dist
 from coqpit import Coqpit
 from torch.amp.autocast_mode import autocast
 from torch.nn.parallel import DistributedDataParallel as DDP
+import heapq
+import torch.nn.functional as F
 from utils import get_model
-from optimizers import describe_update_paths, get_optimizer
+from optimizers import describe_update_paths, freeze_engram_table, get_optimizer
 from data_loaders import (
     DataShard,
     ByteDataShard,
@@ -29,6 +31,7 @@ from data_loaders import (
     CachedHFValidationLoader,
     SLMShardDataLoader,
     SFTPackedDataLoader,
+    SFTBucketedDataLoader,
     print_rank0,
 )
 from tokenizers_config import TokenizerConfig, TokenizerWrapper
@@ -292,6 +295,46 @@ def clip_adamw_or_all_grads(
     return torch.nn.utils.clip_grad_norm_(target_params, max_norm)
 
 
+def compute_per_sample_logit_grad_norms(
+    logits: torch.Tensor,
+    targets: torch.Tensor,
+) -> Tuple[List[float], List[float], List[int]]:
+    """Compute exact per-sample L2 norm of d(sum CE)/d(logits) and mean CE loss over valid targets.
+
+    For each valid token t with target y_t and softmax probabilities p = softmax(z_t),
+    the exact cross-entropy gradient w.r.t. logits is g_t = p - e_{y_t}, whose squared
+    L2 norm is ||g_t||_2^2 = sum(p^2) - 2*p_{y_t} + 1. Summing over valid tokens in
+    sample b gives ||dL_b/dz_b||_2^2 without any backward hook or compile graph break.
+
+    Returns (l2_norms, mean_losses, valid_counts) of length B.
+    """
+    B = int(targets.size(0))
+    l2_norms: List[float] = []
+    mean_losses: List[float] = []
+    valid_counts: List[int] = []
+    with torch.no_grad():
+        for b in range(B):
+            y_b = targets[b]
+            valid = y_b.ne(-1)
+            n_val = int(valid.sum().item())
+            if n_val == 0:
+                l2_norms.append(0.0)
+                mean_losses.append(0.0)
+                valid_counts.append(0)
+                continue
+            z_v = logits[b, valid].detach().float()
+            y_v = y_b[valid]
+            log_p = F.log_softmax(z_v, dim=-1)
+            p = log_p.exp()
+            p_y = p.gather(-1, y_v.unsqueeze(-1)).squeeze(-1)
+            tok_sq = (p.pow(2).sum(dim=-1) - 2.0 * p_y + 1.0).clamp_min(0.0)
+            l2_norms.append(float(tok_sq.sum().sqrt().item()))
+            ce_v = -log_p.gather(-1, y_v.unsqueeze(-1)).squeeze(-1)
+            mean_losses.append(float(ce_v.mean().item()))
+            valid_counts.append(n_val)
+    return l2_norms, mean_losses, valid_counts
+
+
 @dataclass
 class Hyperparameters(Coqpit):
     """Training hyperparameters configuration."""
@@ -352,7 +395,27 @@ class Hyperparameters(Coqpit):
     )
     sft_replay_ratio: float = field(
         default=0.0,
-        metadata={"help": "Fraction of SFT sequences drawn from sft_replay_dir with full-token loss (e.g. 0.08)"}
+        metadata={"help": "Fraction of SFT sequences (or active loss tokens when bucketed) drawn from sft_replay_dir (e.g. 0.20)"}
+    )
+    sft_bucket_lengths: str = field(
+        default="512,1024,2048,4096",
+        metadata={"help": "Comma-separated length buckets for SFTBucketedDataLoader (auto-used when sft_offsets.bin exists)"}
+    )
+    freeze_engram_table: bool = field(
+        default=False,
+        metadata={"help": "Freeze the Engram hash embedding table while keeping Engram projection/gating weights trainable"}
+    )
+    global_token_avg_loss: bool = field(
+        default=False,
+        metadata={"help": "Normalize gradients by total valid tokens across all grad_accum steps and DDP ranks (Tulu 3 / SmolLM3)"}
+    )
+    sft_grad_outlier_log: Optional[str] = field(
+        default=None,
+        metadata={"help": "Optional JSON output path to save top-K highest per-sample logit-gradient-norm examples (T17 telemetry)"}
+    )
+    sft_grad_outlier_topk: int = field(
+        default=50,
+        metadata={"help": "Number of highest-gradient-norm samples to track when sft_grad_outlier_log is set"}
     )
     stop_at_step: int = field(
         default=0,
@@ -673,6 +736,19 @@ class Trainer:
         set_seed(self.args.seed)
         self.model = model_cls(self.model_config).cuda()
 
+        if getattr(self.args, "freeze_engram_table", False):
+            frozen_names = freeze_engram_table(self.model)
+            if self.is_master:
+                frozen_numel = sum(
+                    p.numel() for n, p in self.model.named_parameters() if n in frozen_names
+                )
+                print_rank0(
+                    f"Frozen Engram table params ({frozen_numel:,} params): {frozen_names}"
+                )
+
+        self._grad_outlier_heap: List[Tuple[float, int, Dict[str, Any]]] = []
+        self._grad_outlier_seq: int = 0
+
         if self.args.compile_model:
             print_rank0("Compiling the model...")
             self.model = torch.compile(self.model)
@@ -750,33 +826,71 @@ class Trainer:
                 print_rank0(f"  Context schedule: {self.context_schedule}")
 
     def _setup_sft_loaders(self):
-        """Set up packed SFT data loader (assistant-only mask + optional replay)."""
+        """Set up SFT data loader (length-bucketed single-conversation or packed + optional replay)."""
+        use_bucketed = os.path.exists(os.path.join(self.args.sft_data_dir, "sft_offsets.bin"))
+        buckets = tuple(
+            int(b.strip())
+            for b in getattr(self.args, "sft_bucket_lengths", "512,1024,2048,4096").split(",")
+            if b.strip()
+        )
+        micro_token_budget = self.args.device_batch_size * self.args.sequence_length
+
         if self.is_master:
-            print_rank0("Setting up packed SFT data loader...")
+            mode_label = "bucketed single-conversation" if use_bucketed else "packed"
+            print_rank0(f"Setting up {mode_label} SFT data loader...")
             print_rank0(f"  SFT data dir: {self.args.sft_data_dir}")
             print_rank0(f"  SFT replay dir: {self.args.sft_replay_dir} (ratio={self.args.sft_replay_ratio})")
+            if use_bucketed:
+                print_rank0(f"  Buckets: {buckets}, micro_token_budget={micro_token_budget}")
 
-        self.train_loader = SFTPackedDataLoader(
-            self.args.sft_data_dir,
-            self.args.device_batch_size,
-            self.args.sequence_length,
-            self.rank,
-            self.world_size,
-            replay_data_dir=self.args.sft_replay_dir,
-            replay_ratio=self.args.sft_replay_ratio,
-        )
-
-        self.val_loaders: Dict[str, Any] = {}
-        if self.args.sft_val_data_dir:
-            self.val_loader = SFTPackedDataLoader(
-                self.args.sft_val_data_dir,
+        if use_bucketed:
+            self.train_loader = SFTBucketedDataLoader(
+                sft_data_dir=self.args.sft_data_dir,
+                micro_token_budget=micro_token_budget,
+                max_seq_len=self.args.sequence_length,
+                process_rank=self.rank,
+                num_processes=self.world_size,
+                buckets=buckets,
+                replay_data_dir=self.args.sft_replay_dir,
+                replay_ratio=self.args.sft_replay_ratio,
+                seed=self.args.seed,
+            )
+        else:
+            self.train_loader = SFTPackedDataLoader(
+                self.args.sft_data_dir,
                 self.args.device_batch_size,
                 self.args.sequence_length,
                 self.rank,
                 self.world_size,
-                replay_data_dir=None,
-                replay_ratio=0.0,
+                replay_data_dir=self.args.sft_replay_dir,
+                replay_ratio=self.args.sft_replay_ratio,
             )
+
+        self.val_loaders: Dict[str, Any] = {}
+        if self.args.sft_val_data_dir:
+            val_bucketed = os.path.exists(os.path.join(self.args.sft_val_data_dir, "sft_offsets.bin"))
+            if val_bucketed:
+                self.val_loader = SFTBucketedDataLoader(
+                    sft_data_dir=self.args.sft_val_data_dir,
+                    micro_token_budget=micro_token_budget,
+                    max_seq_len=self.args.sequence_length,
+                    process_rank=self.rank,
+                    num_processes=self.world_size,
+                    buckets=buckets,
+                    replay_data_dir=None,
+                    replay_ratio=0.0,
+                    seed=self.args.seed,
+                )
+            else:
+                self.val_loader = SFTPackedDataLoader(
+                    self.args.sft_val_data_dir,
+                    self.args.device_batch_size,
+                    self.args.sequence_length,
+                    self.rank,
+                    self.world_size,
+                    replay_data_dir=None,
+                    replay_ratio=0.0,
+                )
             self.val_loaders["sft_val"] = self.val_loader
         else:
             self.val_loader = self.train_loader
@@ -1508,28 +1622,37 @@ class Trainer:
         self._last_z_loss = None
 
         active_seq_len, is_prefix_slice, _ = self._apply_context_schedule_for_step(step)
+        args_obj = getattr(self, "args", None)
+        use_global_tok_avg = bool(getattr(args_obj, "global_token_avg_loss", False))
+        track_outliers = bool(getattr(args_obj, "sft_grad_outlier_log", None))
+        outlier_topk = max(1, int(getattr(args_obj, "sft_grad_outlier_topk", 50)))
+        rank_valid_tokens = None
+        rank_loss_sum = None
 
         for i in range(1, self.train_accumulation_steps + 1):
             sync_ctx = self.model.no_sync() if i < self.train_accumulation_steps else nullcontext()
+            cur_meta = getattr(self.train_loader, "last_batch_meta", None)
             with sync_ctx:
                 with self.ctx:
                     if is_prefix_slice and active_seq_len < x.size(1):
+                        y_eff = y[:, :active_seq_len].contiguous()
                         if ref_loss is not None:
                             logits, loss = self.model(
                                 x[:, :active_seq_len].contiguous(),
-                                y[:, :active_seq_len].contiguous(),
+                                y_eff,
                                 ref_loss=ref_loss[:, :active_seq_len].contiguous(),
                             )
                         else:
                             logits, loss = self.model(
                                 x[:, :active_seq_len].contiguous(),
-                                y[:, :active_seq_len].contiguous(),
+                                y_eff,
                             )
                     else:
+                        y_eff = y
                         if ref_loss is not None:
-                            logits, loss = self.model(x, y, ref_loss=ref_loss)
+                            logits, loss = self.model(x, y_eff, ref_loss=ref_loss)
                         else:
-                            logits, loss = self.model(x, y)
+                            logits, loss = self.model(x, y_eff)
                     if isinstance(loss, dict):
                         if i == self.train_accumulation_steps:
                             raw_metrics = {k: v for k, v in loss.items() if k != "total"}
@@ -1544,12 +1667,71 @@ class Trainer:
                             logit_norm_tensor = (
                                 logits.detach().float().pow(2).mean().sqrt()
                             )
+
+                    if track_outliers and torch.is_tensor(logits):
+                        l2_norms, mean_losses, val_cnts = compute_per_sample_logit_grad_norms(
+                            logits, y_eff
+                        )
+                        for b_idx, (gn, ml, vc) in enumerate(
+                            zip(l2_norms, mean_losses, val_cnts)
+                        ):
+                            if vc <= 0:
+                                continue
+                            meta_b = (
+                                cur_meta[b_idx]
+                                if isinstance(cur_meta, list) and b_idx < len(cur_meta)
+                                else {}
+                            )
+                            rec = {
+                                "logit_grad_l2": round(gn, 4),
+                                "logit_grad_rms": round(gn / math.sqrt(vc), 4),
+                                "sample_loss": round(ml, 4),
+                                "valid_tokens": int(vc),
+                                "step": int(step),
+                                "microbatch": int(i),
+                                "rank": int(self.rank),
+                                "is_replay": bool(meta_b.get("is_replay", False)),
+                                "conv_idx": int(meta_b.get("conv_idx", -1)),
+                                "conv_len": int(meta_b.get("conv_len", int(y_eff.size(1)))),
+                                "bucket_len": int(meta_b.get("bucket_len", int(y_eff.size(1)))),
+                            }
+                            self._grad_outlier_seq += 1
+                            entry = (gn, self._grad_outlier_seq, rec)
+                            if len(self._grad_outlier_heap) < outlier_topk:
+                                heapq.heappush(self._grad_outlier_heap, entry)
+                            elif gn > self._grad_outlier_heap[0][0]:
+                                heapq.heapreplace(self._grad_outlier_heap, entry)
+
+                    if use_global_tok_avg:
+                        n_valid_i = y_eff.ne(-1).sum().to(loss.dtype)
+                        loss = loss * n_valid_i
+                        if rank_valid_tokens is None:
+                            rank_valid_tokens = n_valid_i.detach().float()
+                            rank_loss_sum = loss.detach().float()
+                        else:
+                            rank_valid_tokens = rank_valid_tokens + n_valid_i.detach().float()
+                            rank_loss_sum = rank_loss_sum + loss.detach().float()
                     train_loss = loss.detach()
 
                 x, y, ref_loss = self._unpack_batch(self.train_loader.next_batch())
                 loss.backward()
 
-        if self.train_accumulation_steps > 1:
+        if use_global_tok_avg:
+            if rank_valid_tokens is None:
+                rank_valid_tokens = torch.zeros((), device=self.device, dtype=torch.float32)
+                rank_loss_sum = torch.zeros((), device=self.device, dtype=torch.float32)
+            global_valid_tokens = rank_valid_tokens.clone()
+            global_loss_sum = rank_loss_sum.clone()
+            if dist.is_initialized() and self.world_size > 1:
+                dist.all_reduce(global_valid_tokens, op=dist.ReduceOp.SUM)
+                dist.all_reduce(global_loss_sum, op=dist.ReduceOp.SUM)
+            denom = global_valid_tokens.clamp_min(1.0)
+            scale = float(self.world_size) / float(denom.item())
+            grads = [p.grad for p in self.model.parameters() if p.grad is not None]
+            if grads:
+                torch._foreach_mul_(grads, scale)
+            train_loss = (global_loss_sum / denom).detach()
+        elif self.train_accumulation_steps > 1:
             grads = [p.grad for p in self.model.parameters() if p.grad is not None]
             if grads:
                 torch._foreach_div_(grads, self.train_accumulation_steps)
@@ -1584,6 +1766,32 @@ class Trainer:
         self._next_batch = (x, y) if ref_loss is None else (x, y, ref_loss)
 
         return train_loss, metrics
+
+    def _flush_grad_outliers(self, step: int) -> None:
+        """Gather per-rank top-K logit-gradient-norm outlier records and write JSON on rank 0."""
+        out_path = getattr(self.args, "sft_grad_outlier_log", None)
+        if not out_path:
+            return
+        topk = max(1, int(getattr(self.args, "sft_grad_outlier_topk", 50)))
+        local_recs = [rec for (_, _, rec) in self._grad_outlier_heap]
+        if dist.is_initialized() and self.world_size > 1:
+            gathered = [None] * self.world_size
+            dist.all_gather_object(gathered, local_recs)
+            all_recs = [r for sub in gathered if sub for r in sub]
+        else:
+            all_recs = local_recs
+        if self.is_master:
+            all_recs.sort(key=lambda r: r.get("logit_grad_l2", 0.0), reverse=True)
+            top_recs = all_recs[:topk]
+            os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+            payload = {
+                "step": int(step),
+                "topk": topk,
+                "num_records": len(top_recs),
+                "outliers": top_recs,
+            }
+            with open(out_path, "w") as f:
+                json.dump(payload, f, indent=2)
 
     def train(self, start_step: int = 0):
         """Main training loop.
@@ -1656,6 +1864,7 @@ class Trainer:
                     self.save_checkpoint(step, dataloader_state=gathered_dl_state)
                     torch.cuda.synchronize()
                     t0 = time.time()
+                self._flush_grad_outliers(step)
 
             if stop_now:
                 break
