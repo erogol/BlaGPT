@@ -175,7 +175,8 @@ class SimpleEngram(nn.Module):
     def _compute_ngram_hash(
         self,
         input_ids: torch.Tensor,
-        n: int
+        n: int,
+        prev_tokens: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """
         Compute hash indices for N-grams.
@@ -183,6 +184,7 @@ class SimpleEngram(nn.Module):
         Args:
             input_ids: [B, L] token IDs
             n: N-gram size (e.g., 2 for bigrams)
+            prev_tokens: Optional [B, P] preceding token IDs from KV cache
 
         Returns:
             [B, L] hash indices into the embedding table
@@ -195,15 +197,27 @@ class SimpleEngram(nn.Module):
 
         hash_val = torch.zeros(B, L, dtype=torch.long, device=device)
 
-        for k in range(n):
-            if k == 0:
-                shifted = input_ids
-            else:
-                # Shift right by k positions, pad with pad_id
-                pad = torch.full((B, k), self.pad_id, dtype=torch.long, device=device)
-                shifted = torch.cat([pad, input_ids[:, :-k]], dim=1)
+        if prev_tokens is not None:
+            prefix_len = prev_tokens.size(1)
+            full_ids = torch.cat([prev_tokens, input_ids], dim=1)
+            for k in range(n):
+                start = prefix_len - k
+                if start >= 0:
+                    shifted = full_ids[:, start : start + L]
+                else:
+                    pad = torch.full((B, -start), self.pad_id, dtype=torch.long, device=device)
+                    shifted = torch.cat([pad, full_ids[:, : L + start]], dim=1)
+                hash_val = hash_val ^ (shifted * self.hash_multipliers[k])
+        else:
+            for k in range(n):
+                if k == 0:
+                    shifted = input_ids
+                else:
+                    # Shift right by k positions, pad with pad_id
+                    pad = torch.full((B, k), self.pad_id, dtype=torch.long, device=device)
+                    shifted = torch.cat([pad, input_ids[:, :-k]], dim=1)
 
-            hash_val = hash_val ^ (shifted * self.hash_multipliers[k])
+                hash_val = hash_val ^ (shifted * self.hash_multipliers[k])
 
         # Modulo to get table index
         hash_val = hash_val % self.table_size
@@ -214,11 +228,13 @@ class SimpleEngram(nn.Module):
         self,
         hidden_states: torch.Tensor,
         input_ids: torch.Tensor,
+        prev_tokens: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """
         Args:
             hidden_states: [B, L, D] current hidden states
             input_ids: [B, L] original token IDs
+            prev_tokens: Optional [B, P] preceding token IDs from KV cache
 
         Returns:
             [B, L, D] output to add as residual
@@ -226,7 +242,7 @@ class SimpleEngram(nn.Module):
         # 1. Compute N-gram hashes and lookup embeddings
         ngram_embeds = []
         for i, n in enumerate(self.ngram_sizes):
-            hash_ids = self._compute_ngram_hash(input_ids, n)  # [B, L]
+            hash_ids = self._compute_ngram_hash(input_ids, n, prev_tokens=prev_tokens)  # [B, L]
             emb = self.ngram_embeddings[i](hash_ids)  # [B, L, embed_dim]
             ngram_embeds.append(emb)
 
@@ -373,12 +389,17 @@ class NgramLambdaEngram(nn.Module):
             torch.randint(1, 2**31, (ngram,), dtype=torch.long) | 1
         )
 
-    def get_ngram_hash(self, x: torch.Tensor) -> torch.Tensor:
+    def get_ngram_hash(
+        self,
+        x: torch.Tensor,
+        prev_tokens: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
         """
         Compute n-gram hash indices using XOR hashing.
 
         Args:
             x: [B, L] token IDs
+            prev_tokens: Optional [B, P] preceding token IDs from KV cache
 
         Returns:
             [B, L] ngram hash indices
@@ -391,28 +412,44 @@ class NgramLambdaEngram(nn.Module):
         # hash = (t[i] * m[0]) XOR (t[i-1] * m[1]) XOR ... XOR (t[i-n+1] * m[n-1])
         hash_val = torch.zeros(B, L, dtype=torch.long, device=device)
 
-        for k in range(self.ngram):
-            if k == 0:
-                shifted = x
-            else:
-                # Shift right by k positions, pad with zeros
-                shifted = F.pad(x[:, :-k], (k, 0), value=0)
+        if prev_tokens is not None:
+            prefix_len = prev_tokens.size(1)
+            full_ids = torch.cat([prev_tokens, x], dim=1)
+            for k in range(self.ngram):
+                start = prefix_len - k
+                if start >= 0:
+                    shifted = full_ids[:, start : start + L]
+                else:
+                    shifted = F.pad(full_ids[:, : L + start], (-start, 0), value=0)
+                hash_val = hash_val ^ (shifted * self.hash_multipliers[k])
+        else:
+            for k in range(self.ngram):
+                if k == 0:
+                    shifted = x
+                else:
+                    # Shift right by k positions, pad with zeros
+                    shifted = F.pad(x[:, :-k], (k, 0), value=0)
 
-            hash_val = hash_val ^ (shifted * self.hash_multipliers[k])
+                hash_val = hash_val ^ (shifted * self.hash_multipliers[k])
 
         return hash_val % mod
 
-    def get_ngram_embedding(self, input_ids: torch.Tensor) -> torch.Tensor:
+    def get_ngram_embedding(
+        self,
+        input_ids: torch.Tensor,
+        prev_tokens: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
         """
         Compute n-gram embeddings from input token IDs.
 
         Args:
             input_ids: [B, L] token IDs
+            prev_tokens: Optional [B, P] preceding token IDs from KV cache
 
         Returns:
             [B, L, D] ngram embeddings
         """
-        ngram_hash = self.get_ngram_hash(input_ids)
+        ngram_hash = self.get_ngram_hash(input_ids, prev_tokens=prev_tokens)
         return self.ngram_embed(ngram_hash)
 
     def mix_at_layer(
@@ -555,20 +592,39 @@ class MinimalEngram(nn.Module):
                 )
             self.register_buffer("norm_map", build_token_norm_map(vocab_size))
 
-    def forward(self, hidden_states: torch.Tensor, input_ids: torch.Tensor):
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        input_ids: torch.Tensor,
+        prev_tokens: Optional[torch.Tensor] = None,
+    ):
         B, L = input_ids.shape
         device = input_ids.device
 
-        if self.normalize_tokens:
-            input_ids = self.norm_map[input_ids]
+        if prev_tokens is not None:
+            prefix_len = prev_tokens.size(1)
+            full_ids = torch.cat([prev_tokens, input_ids], dim=1)
+            if self.normalize_tokens:
+                full_ids = self.norm_map[full_ids]
+            h = torch.zeros(B, L, dtype=torch.long, device=device)
+            for k in range(self.ngram):
+                start = prefix_len - k
+                if start >= 0:
+                    shifted = full_ids[:, start : start + L]
+                else:
+                    shifted = F.pad(full_ids[:, : L + start], (-start, 0), value=self.pad_id)
+                h = h ^ (shifted * self.multipliers[k])
+            h = h % self.table_size
+        else:
+            if self.normalize_tokens:
+                input_ids = self.norm_map[input_ids]
 
-        # Hash N-gram at each position
-        h = torch.zeros(B, L, dtype=torch.long, device=device)
-        for k in range(self.ngram):
-            shifted = F.pad(input_ids[:, k:], (0, k), value=self.pad_id) if k > 0 else input_ids
-            shifted = F.pad(input_ids, (k, 0), value=self.pad_id)[:, :L]
-            h = h ^ (shifted * self.multipliers[k])
-        h = h % self.table_size
+            # Hash N-gram at each position
+            h = torch.zeros(B, L, dtype=torch.long, device=device)
+            for k in range(self.ngram):
+                shifted = F.pad(input_ids, (k, 0), value=self.pad_id)[:, :L]
+                h = h ^ (shifted * self.multipliers[k])
+            h = h % self.table_size
 
         # Lookup and gate
         mem = self.embedding(h)  # [B, L, D]

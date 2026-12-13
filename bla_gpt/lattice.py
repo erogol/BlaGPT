@@ -22,8 +22,8 @@ def _rms(x, weight=None, eps=1e-6):
 def lattice_scan(g, b, r0):
     """Inclusive affine scan r_t = g_t * r_{t-1} + b_t with r_{-1} = r0.
 
-    g, b: (B, T, D); r0: (D,). Hillis-Steele log-step scan in fp32. It only
-    multiplies gates in [0, 1], so it cannot overflow (no log-cumsum).
+    g, b: (B, T, D); r0: (D,) or (B, D). Hillis-Steele log-step scan in fp32.
+    It only multiplies gates in [0, 1], so it cannot overflow (no log-cumsum).
     """
     g = g.float()
     b = b.float()
@@ -35,7 +35,8 @@ def lattice_scan(g, b, r0):
         b = g * b_prev + b
         g = g * g_prev
         k *= 2
-    return g * r0.float() + b
+    r0_f = r0.float().unsqueeze(1) if r0.ndim == 2 else r0.float()
+    return g * r0_f + b
 
 
 def lattice_scan_ref(g, b, r0):
@@ -120,10 +121,15 @@ class LatticeLayer(nn.Module):
         self.a_log._no_weight_decay = True
         self.w_delta.bias._no_weight_decay = True
 
-    def update(self, x, e=None):
+    def update(self, x, e=None, r_prev=None, attention_mask=None, return_state=False):
         """x: (B, T, C) block input; e: normed token embedding or None.
 
-        Returns the fp32 readout r_hat (B, T, d_r).
+        Optional KV-cache arguments:
+          r_prev: (B, d_r) fp32 recurrent state from previous step (None -> self.r0).
+          attention_mask: (B, T) bool/0-1 mask (0/False holds r constant on pad tokens).
+          return_state: if True, returns (r_hat, r_last) where r_last is (B, d_r) fp32.
+
+        Returns the fp32 readout r_hat (B, T, d_r) (or tuple when return_state=True).
         """
         n = _rms(x, self.norm_in_w)
         pre_d = self.w_delta(n)
@@ -135,24 +141,51 @@ class LatticeLayer(nn.Module):
             delta = F.softplus(pre_d.float())
             g = torch.exp(-torch.exp(self.a_log.float()) * delta)
             c = F.silu(pre_c.float())
-            if self.scan_impl == "triton":
+            b = (1.0 - g) * c
+            if attention_mask is not None:
+                m = attention_mask.to(device=g.device, dtype=torch.bool).unsqueeze(-1)
+                g = torch.where(m, g, torch.ones_like(g))
+                b = torch.where(m, b, torch.zeros_like(b))
+            init_r = self.r0 if r_prev is None else r_prev
+            if g.size(1) == 1:
+                init_f = init_r.float().unsqueeze(1) if init_r.ndim == 2 else init_r.float()
+                r = g * init_f + b
+            elif self.scan_impl == "triton" and x.is_cuda and init_r.ndim == 1:
                 from kernels.lattice_triton import lattice_scan_triton
-                r = lattice_scan_triton(g, (1.0 - g) * c, self.r0)
+                r = lattice_scan_triton(g, b, init_r)
             else:
-                r = lattice_scan(g, (1.0 - g) * c, self.r0)
-            return _rms(r, self.norm_out_w.float())
+                r = lattice_scan(g, b, init_r)
+            r_hat = _rms(r, self.norm_out_w.float())
+            if return_state:
+                return r_hat, r[:, -1, :]
+            return r_hat
 
-    def step(self, holder, key, x):
+    def step(self, holder, key, x, r_prev=None, attention_mask=None, return_state=False):
         """Run the update for this layer and store its readout in holder[key].
 
         With vstream, holder["s"] carries the depth-wise state s^{l-1}
         (None = zero seed at the first Lattice layer) and the stored readout
         is the enriched r_tilde = r_hat + Norm(s^l). The scan state stays raw r.
         """
-        r_hat = self.update(x, holder.get("e"))
+        if return_state or r_prev is not None or attention_mask is not None:
+            res = self.update(
+                x,
+                holder.get("e"),
+                r_prev=r_prev,
+                attention_mask=attention_mask,
+                return_state=return_state,
+            )
+            if return_state:
+                r_hat, r_last = res
+            else:
+                r_hat, r_last = res, None
+        else:
+            r_hat = self.update(x, holder.get("e"))
+            r_last = None
         if self.vstream:
             r_hat, holder["s"] = self.vstream_step(r_hat, holder.get("s"))
         holder[key] = r_hat
+        return r_last
 
     def vstream_step(self, r_hat, s_prev):
         """s^l = s^{l-1} + W_up SiLU(W_down [Norm(r_hat), Norm(s^{l-1})]), fp32."""

@@ -580,9 +580,9 @@ class Block(nn.Module):
             return res_weight * x + branch_out
         return x + branch_out
 
-    def forward(self, x, x_k=None, x_v=None, **kwargs):
-        # Attention branch (only passes x_k/x_v when split Q/K/V depth routing is active)
-        if x_k is None and x_v is None:
+    def forward(self, x, x_k=None, x_v=None, kv_cache=None, layer_idx=None, step_ctx=None, **kwargs):
+        # Attention branch (only passes x_k/x_v/cache kwargs when active)
+        if x_k is None and x_v is None and kv_cache is None:
             x = self._process_branch(x, self.ln_1, self.attn, self.ln_3, self.res_w1)
         else:
             attn_kwargs = {}
@@ -590,6 +590,10 @@ class Block(nn.Module):
                 attn_kwargs["x_k"] = self.ln_1(x_k)
             if x_v is not None:
                 attn_kwargs["x_v"] = self.ln_1(x_v)
+            if kv_cache is not None:
+                attn_kwargs["kv_cache"] = kv_cache
+                attn_kwargs["layer_idx"] = layer_idx
+                attn_kwargs["step_ctx"] = step_ctx
             x = self._process_branch(x, self.ln_1, self.attn, self.ln_3, self.res_w1, **attn_kwargs)
 
         # MLP branch - pass kwargs through
@@ -1197,8 +1201,32 @@ class GPT(nn.Module):
                 object.__setattr__(block.attn_hyper, "_lattice_pre", (mod, self._lattice_holder, str(i)))
         self.lattice = nn.ModuleDict(mods)
 
-    def _lattice_update(self, key, x):
-        self.lattice[key].step(self._lattice_holder, key, x)
+    def create_kv_cache(self, batch_size, max_seq_len=None, device=None, dtype=None):
+        """Allocate a pre-allocated KVCache sized for this model."""
+        from kv_cache import KVCache
+
+        return KVCache.from_model(
+            self,
+            batch_size=batch_size,
+            max_seq_len=max_seq_len,
+            device=device,
+            dtype=dtype,
+        )
+
+    def _lattice_update(self, key, x, kv_cache=None, step_ctx=None):
+        if kv_cache is None:
+            self.lattice[key].step(self._lattice_holder, key, x)
+        else:
+            r_prev = kv_cache.lattice_states.get(key)
+            r_last = self.lattice[key].step(
+                self._lattice_holder,
+                key,
+                x,
+                r_prev=r_prev,
+                attention_mask=step_ctx.step_mask if step_ctx is not None else None,
+                return_state=True,
+            )
+            kv_cache.lattice_states[key] = r_last
 
     def _mbt_forward(self, h, idx, x0=None, x0_ngram=None):
         # F108 MBT (arXiv:2611.19800 Sec. 2.1 Eq. 4; ref code mbt/decoder.py:91-109):
@@ -1220,34 +1248,78 @@ class GPT(nn.Module):
             outs.append(self.mbt_fuse_norms[b](z))
         return self.mbt_fuse_proj(torch.cat(outs, dim=-1))
 
-    def forward(self, idx, targets=None, feedback=None, return_top=False, ref_loss=None):
+    def forward(
+        self,
+        idx,
+        targets=None,
+        feedback=None,
+        return_top=False,
+        ref_loss=None,
+        kv_cache=None,
+        use_cache=False,
+        attention_mask=None,
+    ):
         device = idx.device
         b, t = idx.size()
-        assert t <= self.config.block_size, (
-            f"Cannot forward sequence of length {t}, block size is only {self.config.block_size}"
-        )
-        pos = torch.arange(0, t, dtype=torch.long, device=device)  # shape (t)
 
         # forward the GPT model itself
         tok_emb = self.transformer.wte(idx)  # token embeddings of shape (b, t, n_embd)
-        if self.transformer.wpe is not None:
-            pos_emb = self.transformer.wpe(
-                pos
-            )  # position embeddings of shape (t, n_embd)
-            x = self.transformer.drop(tok_emb + pos_emb)
+
+        if use_cache and kv_cache is None:
+            kv_cache = self.create_kv_cache(
+                batch_size=b,
+                max_seq_len=self.config.block_size,
+                device=device,
+                dtype=tok_emb.dtype,
+            )
+
+        step_ctx = None
+        if kv_cache is not None:
+            step_ctx = kv_cache.prepare_step(t, attention_mask=attention_mask)
+            if self.transformer.wpe is not None:
+                pos_emb = self.transformer.wpe(step_ctx.pos_q)
+                x = self.transformer.drop(tok_emb + pos_emb)
+            else:
+                x = self.transformer.drop(tok_emb)
         else:
-            x = self.transformer.drop(tok_emb)
+            assert t <= self.config.block_size, (
+                f"Cannot forward sequence of length {t}, block size is only {self.config.block_size}"
+            )
+            pos = torch.arange(0, t, dtype=torch.long, device=device)  # shape (t)
+            if self.transformer.wpe is not None:
+                pos_emb = self.transformer.wpe(
+                    pos
+                )  # position embeddings of shape (t, n_embd)
+                x = self.transformer.drop(tok_emb + pos_emb)
+            else:
+                x = self.transformer.drop(tok_emb)
         if feedback is not None:
             # F109: e_t + W rms(top_{t-1}); position 0 keeps its embedding (LoRM mix()).
             fed = self.lf_fusion(F.rms_norm(feedback, (feedback.size(-1),), eps=1e-5))
             x = torch.cat([x[:, :1], x[:, 1:] + fed[:, :-1]], 1)
+
+        # Engram: prepare masked ids and previous token window when caching
+        engram_prev = None
+        engram_ids = idx
+        if kv_cache is not None and self.engram is not None:
+            engram_prev = kv_cache.engram_window
+            if step_ctx.step_mask is not None:
+                engram_ids = torch.where(
+                    step_ctx.step_mask,
+                    idx,
+                    torch.full_like(idx, kv_cache.engram_pad_id),
+                )
 
         # Engram: compute n-gram embedding and store initial state for lambda mixing
         x0 = None
         x0_ngram = None
         if self.engram is not None and self.engram_variant == "ngram_lambda":
             x0 = x  # Initial token embedding (after dropout)
-            x0_ngram = self.engram.get_ngram_embedding(idx)  # N-gram hash embedding
+            x0_ngram = (
+                self.engram.get_ngram_embedding(engram_ids, prev_tokens=engram_prev)
+                if kv_cache is not None
+                else self.engram.get_ngram_embedding(idx)
+            )  # N-gram hash embedding
 
         if self.lattice is not None:
             # F107 inj: parameter-free RMS norm of the token embedding.
@@ -1337,7 +1409,11 @@ class GPT(nn.Module):
                         x_k = self.engram.mix_at_layer(x_k, x0, x0_ngram, layer_idx)
                         x_v = self.engram.mix_at_layer(x_v, x0, x0_ngram, layer_idx)
                 else:  # "simple" or "minimal"
-                    _eng_delta = self.engram(x, idx)
+                    _eng_delta = (
+                        self.engram(x, engram_ids, prev_tokens=engram_prev)
+                        if kv_cache is not None
+                        else self.engram(x, idx)
+                    )
                     x = x + _eng_delta
                     if _split_qkv:
                         x_k = x_k + _eng_delta
@@ -1348,10 +1424,29 @@ class GPT(nn.Module):
                 and str(layer_idx) in self.lattice
             ):
                 # F107: horizontal update reads the block input h^{l-1}.
-                self._lattice_update(str(layer_idx), x)
+                self._lattice_update(str(layer_idx), x, kv_cache=kv_cache, step_ctx=step_ctx)
             if _attn_res:
                 _h_in = x
-                if _split_qkv:
+                if kv_cache is not None:
+                    if _split_qkv:
+                        x = block(
+                            x,
+                            token_ids=idx,
+                            x_k=x_k,
+                            x_v=x_v,
+                            kv_cache=kv_cache,
+                            layer_idx=layer_idx,
+                            step_ctx=step_ctx,
+                        )
+                    else:
+                        x = block(
+                            x,
+                            token_ids=idx,
+                            kv_cache=kv_cache,
+                            layer_idx=layer_idx,
+                            step_ctx=step_ctx,
+                        )
+                elif _split_qkv:
                     x = block(x, token_ids=idx, x_k=x_k, x_v=x_v)
                 else:
                     x = block(x, token_ids=idx)
@@ -1364,6 +1459,14 @@ class GPT(nn.Module):
                     _ar_vs.append(x - _h_in)
             elif M_loom is not None:
                 x, M_loom = block(x, M_loom, token_ids=idx)
+            elif kv_cache is not None:
+                x = block(
+                    x,
+                    token_ids=idx,
+                    kv_cache=kv_cache,
+                    layer_idx=layer_idx,
+                    step_ctx=step_ctx,
+                )
             else:
                 x = block(x, token_ids=idx)
             if _muddformer:
@@ -1373,6 +1476,10 @@ class GPT(nn.Module):
                     x = x + self.muddformer_mix_coef[layer_idx] * _muddformer_ref
             if _unet_skips is not None and layer_idx < _n_layers // 2:
                 _unet_skips.append(x)
+
+        if kv_cache is not None:
+            kv_cache.update_engram_window(idx, step_mask=step_ctx.step_mask)
+            kv_cache.advance(step_ctx)
 
         if _attn_res:
             _srcs = (_ar_blocks + [_ar_partial]) if _ar_bs > 0 else _ar_vs
@@ -1516,6 +1623,8 @@ class GPT(nn.Module):
             )  # note: using list [-1] to preserve the time dim
             loss = None
 
+        if use_cache:
+            return logits, loss, kv_cache
         return logits, loss
 
     def crop_block_size(self, block_size):
@@ -1680,12 +1789,114 @@ class GPT(nn.Module):
         return mfu
 
     @torch.no_grad()
-    def generate(self, idx, max_new_tokens, temperature=1.0, top_k=None):
+    def generate(
+        self,
+        idx,
+        max_new_tokens,
+        temperature=1.0,
+        top_k=None,
+        top_p=None,
+        eos_token_id=None,
+        stop_token_ids=None,
+        attention_mask=None,
+        use_cache=True,
+    ):
+        """Generate up to `max_new_tokens` tokens conditioned on `idx` ([B, T]).
+
+        Uses native KVCache (attention KV + Latent Lattice state + Engram rolling
+        window) when `use_cache=True`. Supports greedy decoding (`temperature=0`),
+        temperature scaling, top-k, top-p (nucleus) sampling, stop tokens, and
+        left-padded batched prompts via `attention_mask`.
         """
-        Take a conditioning sequence of indices idx (LongTensor of shape (b,t)) and complete
-        the sequence max_new_tokens times, feeding the predictions back into the model each time.
-        Most likely you'll want to make sure to be in model.eval() mode of operation for this.
-        """
+        if max_new_tokens <= 0:
+            return idx
+
+        stop_ids: set[int] = set()
+        if eos_token_id is not None:
+            stop_ids.add(int(eos_token_id))
+        if stop_token_ids is not None:
+            for tid in stop_token_ids:
+                stop_ids.add(int(tid))
+
+        can_cache = (
+            bool(use_cache)
+            and not getattr(self.config, "use_hyper_connections", False)
+            and not getattr(self.config, "use_loom", False)
+            and getattr(self.config, "mbt_branches", 0) == 0
+            and getattr(self.config, "pos_encoding", "rotary") != "relative"
+        )
+
+        def _sample_next(step_logits: torch.Tensor) -> torch.Tensor:
+            if temperature is None or temperature <= 0.0:
+                return step_logits.argmax(dim=-1, keepdim=True)
+            scaled = step_logits / float(temperature)
+            if top_k is not None:
+                v, _ = torch.topk(scaled, min(int(top_k), scaled.size(-1)))
+                scaled = scaled.masked_fill(scaled < v[:, [-1]], float("-inf"))
+            if top_p is not None and 0.0 < float(top_p) < 1.0:
+                sorted_logits, sorted_indices = torch.sort(scaled, descending=True, dim=-1)
+                cumulative_probs = torch.cumsum(F.softmax(sorted_logits, dim=-1), dim=-1)
+                sorted_remove = cumulative_probs > float(top_p)
+                sorted_remove[..., 1:] = sorted_remove[..., :-1].clone()
+                sorted_remove[..., 0] = False
+                remove_mask = torch.zeros_like(sorted_remove).scatter_(
+                    -1, sorted_indices, sorted_remove
+                )
+                scaled = scaled.masked_fill(remove_mask, float("-inf"))
+            probs = F.softmax(scaled, dim=-1)
+            return torch.multinomial(probs, num_samples=1)
+
+        B = idx.size(0)
+        finished = (
+            torch.zeros(B, dtype=torch.bool, device=idx.device) if stop_ids else None
+        )
+        pad_fill = int(eos_token_id) if eos_token_id is not None else (
+            next(iter(stop_ids)) if stop_ids else 0
+        )
+
+        if can_cache:
+            # Crop prompt from the left if prompt + max_new_tokens > block_size
+            max_prompt = max(1, self.config.block_size - max_new_tokens)
+            idx_prefill = idx[:, -max_prompt:] if idx.size(1) > max_prompt else idx
+            mask_prefill = (
+                attention_mask[:, -max_prompt:]
+                if (attention_mask is not None and attention_mask.size(1) > max_prompt)
+                else attention_mask
+            )
+            max_cache_len = min(
+                self.config.block_size, idx_prefill.size(1) + max_new_tokens
+            )
+            kv_cache = self.create_kv_cache(
+                batch_size=B,
+                max_seq_len=max_cache_len,
+                device=idx.device,
+                dtype=self.transformer.wte.weight.dtype,
+            )
+            logits, _, kv_cache = self(
+                idx_prefill,
+                kv_cache=kv_cache,
+                use_cache=True,
+                attention_mask=mask_prefill,
+            )
+            for step in range(max_new_tokens):
+                idx_next = _sample_next(logits[:, -1, :])
+                if finished is not None:
+                    idx_next = torch.where(
+                        finished[:, None],
+                        torch.full_like(idx_next, pad_fill),
+                        idx_next,
+                    )
+                    for sid in stop_ids:
+                        finished = finished | (idx_next.squeeze(-1) == sid)
+                idx = torch.cat((idx, idx_next), dim=1)
+                if finished is not None and bool(finished.all().item()):
+                    break
+                if step + 1 < max_new_tokens and kv_cache.seq_len < kv_cache.max_seq_len:
+                    logits, _, kv_cache = self(
+                        idx_next, kv_cache=kv_cache, use_cache=True
+                    )
+            return idx
+
         for _ in range(max_new_tokens):
             # if the sequence context is growing too long we must crop it at block_size
             idx_cond = (
@@ -1695,17 +1906,18 @@ class GPT(nn.Module):
             )
             # forward the model to get the logits for the index in the sequence
             logits, _ = self(idx_cond)
-            # pluck the logits at the final step and scale by desired temperature
-            logits = logits[:, -1, :] / temperature
-            # optionally crop the logits to only the top k options
-            if top_k is not None:
-                v, _ = torch.topk(logits, min(top_k, logits.size(-1)))
-                logits[logits < v[:, [-1]]] = -float("Inf")
-            # apply softmax to convert logits to (normalized) probabilities
-            probs = F.softmax(logits, dim=-1)
-            # sample from the distribution
-            idx_next = torch.multinomial(probs, num_samples=1)
+            idx_next = _sample_next(logits[:, -1, :])
+            if finished is not None:
+                idx_next = torch.where(
+                    finished[:, None],
+                    torch.full_like(idx_next, pad_fill),
+                    idx_next,
+                )
+                for sid in stop_ids:
+                    finished = finished | (idx_next.squeeze(-1) == sid)
             # append sampled index to the running sequence and continue
             idx = torch.cat((idx, idx_next), dim=1)
+            if finished is not None and bool(finished.all().item()):
+                break
 
         return idx

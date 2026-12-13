@@ -169,6 +169,7 @@ def build_lm_eval_adapter(
     batch_size: int = 8,
     device: str = "cuda",
     dtype: torch.dtype = torch.bfloat16,
+    use_kv_cache: bool = True,
 ):
     """Build an lm_eval.api.model.LM wrapper around an in-memory BlaGPT model."""
     from lm_eval.api.model import LM
@@ -182,6 +183,7 @@ def build_lm_eval_adapter(
             self._batch_size = int(batch_size)
             self._device = device
             self._dtype = dtype
+            self._use_kv_cache = bool(use_kv_cache)
 
         @property
         def eot_token_id(self) -> int:
@@ -272,6 +274,21 @@ def build_lm_eval_adapter(
             return results
 
         @torch.no_grad()
+        def _forward_step_cached(
+            self, input_ids: torch.Tensor, kv_cache: Any
+        ) -> Tuple[torch.Tensor, Any]:
+            if self._dtype is not None and input_ids.device.type == "cuda":
+                with torch.amp.autocast(device_type="cuda", dtype=self._dtype):
+                    logits, _, kv_cache = self._model(
+                        input_ids, kv_cache=kv_cache, use_cache=True
+                    )
+            else:
+                logits, _, kv_cache = self._model(
+                    input_ids, kv_cache=kv_cache, use_cache=True
+                )
+            return logits.float(), kv_cache
+
+        @torch.no_grad()
         def generate_until(self, requests) -> List[str]:
             outputs: List[str] = []
             for req in requests:
@@ -286,11 +303,47 @@ def build_lm_eval_adapter(
                 if not ids:
                     ids = [self.eot_token_id]
                 generated: List[int] = []
-                for _ in range(max_new):
-                    inp = torch.tensor(
-                        [ids[-self._max_length :]], dtype=torch.long, device=self._device
+
+                use_cache = (
+                    self._use_kv_cache
+                    and hasattr(self._model, "create_kv_cache")
+                    and len(ids) < self._max_length
+                )
+                kv_cache = None
+                if use_cache:
+                    cache_len = min(self._max_length, len(ids) + max_new)
+                    kv_cache = self._model.create_kv_cache(
+                        batch_size=1,
+                        max_seq_len=cache_len,
+                        device=self._device,
+                        dtype=self._model.transformer.wte.weight.dtype,
                     )
-                    logits = forward_logits(self._model, inp, self._dtype)
+                    inp = torch.tensor([ids], dtype=torch.long, device=self._device)
+                    logits, kv_cache = self._forward_step_cached(inp, kv_cache)
+
+                for step in range(max_new):
+                    if use_cache and kv_cache is not None:
+                        if step > 0:
+                            if kv_cache.seq_len < kv_cache.max_seq_len:
+                                inp = torch.tensor(
+                                    [[ids[-1]]], dtype=torch.long, device=self._device
+                                )
+                                logits, kv_cache = self._forward_step_cached(inp, kv_cache)
+                            else:
+                                # Sliding-window overflow beyond max_length: seamless uncached fallback
+                                use_cache = False
+                                kv_cache = None
+                                inp = torch.tensor(
+                                    [ids[-self._max_length :]],
+                                    dtype=torch.long,
+                                    device=self._device,
+                                )
+                                logits = forward_logits(self._model, inp, self._dtype)
+                    else:
+                        inp = torch.tensor(
+                            [ids[-self._max_length :]], dtype=torch.long, device=self._device
+                        )
+                        logits = forward_logits(self._model, inp, self._dtype)
                     next_id = int(logits[0, -1, :].argmax().item())
                     if next_id == self.eot_token_id:
                         break
