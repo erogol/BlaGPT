@@ -19,6 +19,7 @@ from coqpit import Coqpit
 from torch.amp.autocast_mode import autocast
 from torch.nn.parallel import DistributedDataParallel as DDP
 import heapq
+import math
 import torch.nn.functional as F
 from utils import get_model
 from optimizers import describe_update_paths, freeze_engram_table, get_optimizer
