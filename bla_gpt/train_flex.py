@@ -1683,24 +1683,27 @@ class Trainer:
                                 if isinstance(cur_meta, list) and b_idx < len(cur_meta)
                                 else {}
                             )
+                            if meta_b.get("is_replay", False):
+                                continue
+                            gn_rms = gn / math.sqrt(vc)
                             rec = {
                                 "logit_grad_l2": round(gn, 4),
-                                "logit_grad_rms": round(gn / math.sqrt(vc), 4),
+                                "logit_grad_rms": round(gn_rms, 4),
                                 "sample_loss": round(ml, 4),
                                 "valid_tokens": int(vc),
                                 "step": int(step),
                                 "microbatch": int(i),
                                 "rank": int(self.rank),
-                                "is_replay": bool(meta_b.get("is_replay", False)),
+                                "is_replay": False,
                                 "conv_idx": int(meta_b.get("conv_idx", -1)),
                                 "conv_len": int(meta_b.get("conv_len", int(y_eff.size(1)))),
                                 "bucket_len": int(meta_b.get("bucket_len", int(y_eff.size(1)))),
                             }
                             self._grad_outlier_seq += 1
-                            entry = (gn, self._grad_outlier_seq, rec)
+                            entry = (gn_rms, self._grad_outlier_seq, rec)
                             if len(self._grad_outlier_heap) < outlier_topk:
                                 heapq.heappush(self._grad_outlier_heap, entry)
-                            elif gn > self._grad_outlier_heap[0][0]:
+                            elif gn_rms > self._grad_outlier_heap[0][0]:
                                 heapq.heapreplace(self._grad_outlier_heap, entry)
 
                     if use_global_tok_avg:
@@ -1782,7 +1785,7 @@ class Trainer:
         else:
             all_recs = local_recs
         if self.is_master:
-            all_recs.sort(key=lambda r: r.get("logit_grad_l2", 0.0), reverse=True)
+            all_recs.sort(key=lambda r: r.get("logit_grad_rms", 0.0), reverse=True)
             top_recs = all_recs[:topk]
             os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
             payload = {
