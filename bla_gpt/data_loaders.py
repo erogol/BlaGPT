@@ -1112,3 +1112,282 @@ class SLMShardDataLoader:
                 ref_loss.cuda(non_blocking=True),
             )
         return x, y, ref_loss
+
+
+def render_chatml_with_mask(
+    messages: List[Dict[str, str]],
+    tokenizer: Any,
+) -> Tuple[List[int], List[int]]:
+    """Render a ChatML conversation into (token_ids, loss_mask).
+
+    Uses the exact HuggingFaceTB/cosmo2-tokenizer ChatML template:
+        <|im_start|>{role}\n{content}<|im_end|>\n
+    Sets loss_mask=1 ONLY on assistant content tokens and the assistant's
+    <|im_end|> token, and 0 on all system/user/template/trailing-newline tokens.
+    """
+    tokens: List[int] = []
+    mask: List[int] = []
+    im_end_ids = tokenizer.encode("<|im_end|>")
+    nl_ids = tokenizer.encode("\n")
+
+    for msg in messages:
+        role = msg["role"]
+        content = msg.get("content") or ""
+        header_ids = tokenizer.encode(f"<|im_start|>{role}\n")
+        content_ids = tokenizer.encode(content) if content else []
+
+        tokens.extend(header_ids)
+        mask.extend([0] * len(header_ids))
+
+        is_assistant = role == "assistant"
+        tokens.extend(content_ids)
+        mask.extend([1 if is_assistant else 0] * len(content_ids))
+
+        tokens.extend(im_end_ids)
+        mask.extend([1 if is_assistant else 0] * len(im_end_ids))
+
+        tokens.extend(nl_ids)
+        mask.extend([0] * len(nl_ids))
+
+    return tokens, mask
+
+
+def pack_sft_sequences(
+    samples: Any,
+    seq_len: int,
+    eos_token_id: int,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Pack (tokens, mask) samples into fixed (N, seq_len + 1) blocks separated by EOS.
+
+    Each block has length ``seq_len + 1`` so ``x = block[:-1]`` and
+    ``y = block[1:]`` (masked to ``-1`` wherever ``mask[1:] == 0``).
+    Blocks with zero unmasked target tokens are dropped to prevent NaN loss.
+    """
+    block_len = int(seq_len) + 1
+    buf_toks: List[int] = []
+    buf_mask: List[int] = []
+    blocks_toks: List[List[int]] = []
+    blocks_mask: List[List[int]] = []
+
+    for toks, msk in samples:
+        if len(toks) != len(msk):
+            raise ValueError(f"Token/mask length mismatch: {len(toks)} vs {len(msk)}")
+        if not toks:
+            continue
+        buf_toks.extend(toks)
+        buf_mask.extend(msk)
+        buf_toks.append(int(eos_token_id))
+        buf_mask.append(0)
+
+        while len(buf_toks) >= block_len:
+            bt = buf_toks[:block_len]
+            bm = buf_mask[:block_len]
+            buf_toks = buf_toks[block_len:]
+            buf_mask = buf_mask[block_len:]
+            if any(bm[1:]):
+                blocks_toks.append(bt)
+                blocks_mask.append(bm)
+
+    if not blocks_toks:
+        return (
+            np.empty((0, block_len), dtype=np.uint16),
+            np.empty((0, block_len), dtype=np.uint8),
+        )
+    return (
+        np.asarray(blocks_toks, dtype=np.uint16),
+        np.asarray(blocks_mask, dtype=np.uint8),
+    )
+
+
+class SFTPackedDataLoader:
+    """Distributed packed SFT dataloader with assistant-only loss mask and optional replay.
+
+    Expects ``sft_tokens.bin`` (uint16) and ``sft_mask.bin`` (uint8) in ``sft_data_dir``,
+    both shaped ``(N_sft, seq_length + 1)``. When ``replay_data_dir`` and
+    ``replay_ratio > 0`` are set, deterministically mixes full-token-loss pretraining
+    sequences from ``shard_*_tokens.bin`` in ``replay_data_dir`` at the exact target
+    sequence/token fraction ``replay_ratio`` using a stateless Bresenham schedule.
+    """
+
+    def __init__(
+        self,
+        sft_data_dir: str,
+        batch_size: int,
+        seq_length: int,
+        process_rank: int,
+        num_processes: int,
+        replay_data_dir: Optional[str] = None,
+        replay_ratio: float = 0.0,
+        device: Optional[str] = None,
+    ):
+        self.sft_data_dir = sft_data_dir
+        self.batch_size = int(batch_size)
+        self.seq_length = int(seq_length)
+        self.block_len = self.seq_length + 1
+        self.process_rank = int(process_rank)
+        self.num_processes = int(num_processes)
+        self.replay_data_dir = replay_data_dir
+        self.replay_ratio = float(replay_ratio)
+        self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
+
+        if not (0.0 <= self.replay_ratio < 1.0):
+            raise ValueError(f"replay_ratio must be in [0.0, 1.0), got {self.replay_ratio}")
+
+        tok_path = os.path.join(sft_data_dir, "sft_tokens.bin")
+        mask_path = os.path.join(sft_data_dir, "sft_mask.bin")
+        if not os.path.exists(tok_path) or not os.path.exists(mask_path):
+            raise ValueError(
+                f"SFTPackedDataLoader requires sft_tokens.bin and sft_mask.bin in {sft_data_dir}"
+            )
+
+        tok_bytes = os.path.getsize(tok_path)
+        mask_bytes = os.path.getsize(mask_path)
+        row_tok_bytes = self.block_len * 2
+        row_mask_bytes = self.block_len
+        if tok_bytes == 0 or tok_bytes % row_tok_bytes != 0:
+            raise ValueError(
+                f"{tok_path} size ({tok_bytes}) is not a positive multiple of {row_tok_bytes}"
+            )
+        n_tok_rows = tok_bytes // row_tok_bytes
+        if mask_bytes != n_tok_rows * row_mask_bytes:
+            raise ValueError(
+                f"Mask size mismatch: expected {n_tok_rows * row_mask_bytes}, got {mask_bytes}"
+            )
+
+        self.num_sft_seqs = n_tok_rows
+        self._sft_tok_mm = np.memmap(
+            tok_path, dtype=np.uint16, mode="r", shape=(self.num_sft_seqs, self.block_len)
+        )
+        self._sft_mask_mm = np.memmap(
+            mask_path, dtype=np.uint8, mode="r", shape=(self.num_sft_seqs, self.block_len)
+        )
+        self.ntok_total = self.num_sft_seqs * self.seq_length
+
+        # Optional pretraining replay shards (SLMShardDataLoader uint16 format)
+        self.replay_files: List[str] = []
+        self.replay_shard_blocks: List[int] = []
+        self.replay_shard_offsets: List[int] = []
+        self.replay_block_size: int = 4096
+        self.replay_seqs_per_block: int = 1
+        self.total_replay_seqs: int = 0
+        self._open_replay_shard: int = -1
+        self._replay_mm: Optional[np.memmap] = None
+
+        if self.replay_data_dir and self.replay_ratio > 0.0:
+            manifest_path = os.path.join(self.replay_data_dir, "manifest.json")
+            if os.path.exists(manifest_path):
+                with open(manifest_path, "r") as f:
+                    self.replay_block_size = int(json.load(f).get("block_size", 4096))
+            if self.replay_block_size % self.seq_length != 0:
+                raise ValueError(
+                    f"replay_block_size ({self.replay_block_size}) must be a multiple of "
+                    f"seq_length ({self.seq_length})"
+                )
+            self.replay_seqs_per_block = self.replay_block_size // self.seq_length
+            self.replay_files = sorted(
+                glob.glob(os.path.join(self.replay_data_dir, "shard_*_tokens.bin"))
+            )
+            if not self.replay_files:
+                raise ValueError(
+                    f"No replay shards matching shard_*_tokens.bin in {self.replay_data_dir}"
+                )
+            row_bytes = self.replay_block_size * 2
+            offset = 0
+            for path in self.replay_files:
+                sz = os.path.getsize(path)
+                if sz == 0 or sz % row_bytes != 0:
+                    raise ValueError(
+                        f"Replay shard {path} size ({sz}) not a multiple of {row_bytes}"
+                    )
+                n_blocks = sz // row_bytes
+                self.replay_shard_blocks.append(n_blocks)
+                self.replay_shard_offsets.append(offset)
+                offset += n_blocks
+            self._replay_shard_ends = np.cumsum(self.replay_shard_blocks)
+            self.total_replay_seqs = offset * self.replay_seqs_per_block
+
+        self.reset()
+
+    def _get_replay_memmap(self, shard_idx: int) -> np.memmap:
+        if self._open_replay_shard != shard_idx:
+            self._replay_mm = None
+            n_blocks = self.replay_shard_blocks[shard_idx]
+            self._replay_mm = np.memmap(
+                self.replay_files[shard_idx],
+                dtype=np.uint16,
+                mode="r",
+                shape=(n_blocks, self.replay_block_size),
+            )
+            self._open_replay_shard = shard_idx
+        return self._replay_mm
+
+    def is_replay_seq(self, seq_id: int) -> bool:
+        """Stateless deterministic Bresenham selector for replay sequences."""
+        if self.total_replay_seqs <= 0 or self.replay_ratio <= 0.0:
+            return False
+        return int((seq_id + 1) * self.replay_ratio) > int(seq_id * self.replay_ratio)
+
+    def num_eval_steps(self, max_steps: Optional[int] = None) -> int:
+        seqs_per_step = self.batch_size * self.num_processes
+        if seqs_per_step <= 0:
+            return 1
+        available = max(1, self.num_sft_seqs // seqs_per_step)
+        if max_steps is not None and max_steps > 0:
+            return min(available, max_steps)
+        return available
+
+    def reset(self) -> None:
+        self.global_seq_idx = self.process_rank * self.batch_size
+
+    def state_dict(self) -> Dict[str, Any]:
+        return {
+            "global_seq_idx": int(self.global_seq_idx),
+            "batch_size": self.batch_size,
+            "seq_length": self.seq_length,
+            "replay_ratio": self.replay_ratio,
+        }
+
+    def load_state_dict(self, state: Dict[str, Any]) -> None:
+        if not isinstance(state, dict) or "global_seq_idx" not in state:
+            raise ValueError(f"Incompatible dataloader state for SFTPackedDataLoader: {state!r}")
+        self.global_seq_idx = int(state["global_seq_idx"])
+
+    def next_batch(self) -> Tuple[torch.Tensor, torch.Tensor]:
+        B, T = self.batch_size, self.seq_length
+        x_np = np.empty((B, T), dtype=np.int64)
+        y_np = np.empty((B, T), dtype=np.int64)
+
+        base_seq = self.global_seq_idx
+        for i in range(B):
+            seq_id = base_seq + i
+            if self.is_replay_seq(seq_id):
+                r_idx = int(seq_id * self.replay_ratio) % self.total_replay_seqs
+                block_g = r_idx // self.replay_seqs_per_block
+                sub_idx = r_idx % self.replay_seqs_per_block
+                off = sub_idx * T
+                shard_idx = int(np.searchsorted(self._replay_shard_ends, block_g, side="right"))
+                local_block = block_g - self.replay_shard_offsets[shard_idx]
+                row = self._get_replay_memmap(shard_idx)[local_block]
+                x_np[i] = row[off : off + T]
+                if off + T < self.replay_block_size:
+                    y_np[i] = row[off + 1 : off + T + 1]
+                else:
+                    if T > 1:
+                        y_np[i, :-1] = row[off + 1 : self.replay_block_size]
+                    y_np[i, -1] = -1
+            else:
+                s_idx = (seq_id - int(seq_id * self.replay_ratio)) % self.num_sft_seqs
+                tok_row = self._sft_tok_mm[s_idx]
+                mask_row = self._sft_mask_mm[s_idx]
+                x_np[i] = tok_row[:T]
+                y_row = tok_row[1 : T + 1].astype(np.int64)
+                y_row[mask_row[1 : T + 1] == 0] = -1
+                y_np[i] = y_row
+
+        self.global_seq_idx += B * self.num_processes
+
+        x = torch.from_numpy(x_np)
+        y = torch.from_numpy(y_np)
+        if self.device == "cuda":
+            return x.cuda(non_blocking=True), y.cuda(non_blocking=True)
+        return x, y

@@ -28,6 +28,7 @@ from data_loaders import (
     HFDatasetConfig,
     CachedHFValidationLoader,
     SLMShardDataLoader,
+    SFTPackedDataLoader,
     print_rank0,
 )
 from tokenizers_config import TokenizerConfig, TokenizerWrapper
@@ -336,6 +337,27 @@ class Hyperparameters(Coqpit):
         default=1.0,
         metadata={"help": "Fraction of highest excess-loss tokens kept during SLM training (e.g. 0.60; 1.0 disables masking)"}
     )
+    # Packed SFT binary shards (assistant-only mask + optional pretraining replay)
+    sft_data_dir: Optional[str] = field(
+        default=None,
+        metadata={"help": "Directory containing packed SFT shards (sft_tokens.bin + sft_mask.bin)"}
+    )
+    sft_val_data_dir: Optional[str] = field(
+        default=None,
+        metadata={"help": "Directory containing packed SFT validation shards (sft_tokens.bin + sft_mask.bin)"}
+    )
+    sft_replay_dir: Optional[str] = field(
+        default=None,
+        metadata={"help": "Optional directory containing shard_*_tokens.bin for pretraining replay during SFT"}
+    )
+    sft_replay_ratio: float = field(
+        default=0.0,
+        metadata={"help": "Fraction of SFT sequences drawn from sft_replay_dir with full-token loss (e.g. 0.08)"}
+    )
+    stop_at_step: int = field(
+        default=0,
+        metadata={"help": "Optional early stop step (0 = run to num_iterations); saves checkpoint and exits cleanly"}
+    )
     # HuggingFace streaming mode
     use_hf_streaming: bool = field(
         default=False,
@@ -600,6 +622,7 @@ class Trainer:
 
         # Override Hyperparameters with matching model_config attributes
         cli_slm_keep_ratio = getattr(self.args, "slm_keep_ratio", 1.0)
+        cli_optimizer_override = getattr(self.args, "_cli_optimizer_override", None)
         overridden_params = []
         for key, value in self.model_config.to_dict().items():
             if hasattr(self.args, key):
@@ -611,6 +634,15 @@ class Trainer:
         # Apply explicit JSON config overrides for Hyperparameters keys (parity with train.py)
         if config_path:
             _apply_json_overrides(self.args, config_path)
+
+        # Explicit CLI --optimizer overrides model_config and JSON optimizer_name
+        if cli_optimizer_override:
+            self.args.optimizer_name = cli_optimizer_override
+        if self.args.optimizer_name.lower() == "adamw":
+            opt_args = dict(getattr(self.args, "optimizer_args", None) or {})
+            if getattr(self.args, "weight_decay", 0) is not None:
+                opt_args["weight_decay"] = float(self.args.weight_decay)
+            self.args.optimizer_args = opt_args
 
         # Propagate explicit CLI --slm_keep_ratio if config did not set one
         if (
@@ -688,7 +720,9 @@ class Trainer:
 
     def setup_data_loaders(self):
         """Initialize training and validation data loaders."""
-        if self.args.slm_data_dir:
+        if self.args.sft_data_dir:
+            self._setup_sft_loaders()
+        elif self.args.slm_data_dir:
             self._setup_slm_loaders()
         elif self.args.use_hf_streaming:
             self._setup_hf_streaming_loaders()
@@ -714,6 +748,47 @@ class Trainer:
             print_rank0(f"  Validation steps: {self.val_steps}")
             if self.context_schedule:
                 print_rank0(f"  Context schedule: {self.context_schedule}")
+
+    def _setup_sft_loaders(self):
+        """Set up packed SFT data loader (assistant-only mask + optional replay)."""
+        if self.is_master:
+            print_rank0("Setting up packed SFT data loader...")
+            print_rank0(f"  SFT data dir: {self.args.sft_data_dir}")
+            print_rank0(f"  SFT replay dir: {self.args.sft_replay_dir} (ratio={self.args.sft_replay_ratio})")
+
+        self.train_loader = SFTPackedDataLoader(
+            self.args.sft_data_dir,
+            self.args.device_batch_size,
+            self.args.sequence_length,
+            self.rank,
+            self.world_size,
+            replay_data_dir=self.args.sft_replay_dir,
+            replay_ratio=self.args.sft_replay_ratio,
+        )
+
+        self.val_loaders: Dict[str, Any] = {}
+        if self.args.sft_val_data_dir:
+            self.val_loader = SFTPackedDataLoader(
+                self.args.sft_val_data_dir,
+                self.args.device_batch_size,
+                self.args.sequence_length,
+                self.rank,
+                self.world_size,
+                replay_data_dir=None,
+                replay_ratio=0.0,
+            )
+            self.val_loaders["sft_val"] = self.val_loader
+        else:
+            self.val_loader = self.train_loader
+            self.val_loaders["sft_train"] = self.val_loader
+
+        if self.is_master:
+            print_rank0(
+                f"  SFT sequences: {self.train_loader.num_sft_seqs:,} "
+                f"({self.train_loader.ntok_total:,} tokens), "
+                f"replay_seqs={self.train_loader.total_replay_seqs:,}"
+            )
+            print_rank0(f"  Validation sets: {list(self.val_loaders.keys())}")
 
     def _setup_slm_loaders(self):
         """Set up pre-scored Rho-1 SLM training shards + validation loaders."""
@@ -1101,7 +1176,13 @@ class Trainer:
         print_rank0(f"Model parameters: {total_formatted} total ({total_params:,}), {trainable_formatted} trainable ({trainable_params:,})")
 
         print_rank0("=" * 100)
-        if self.args.slm_data_dir:
+        if self.args.sft_data_dir:
+            print_rank0("Data mode: Packed SFT (assistant-only mask + optional replay)")
+            print_rank0(f"  SFT dir: {self.args.sft_data_dir}")
+            print_rank0(f"  SFT replay dir: {self.args.sft_replay_dir} (ratio={self.args.sft_replay_ratio})")
+            print_rank0(f"  Optimizer: {self.args.optimizer_name}")
+            print_rank0(f"  Vocab size: {getattr(self.model_config, 'vocab_size', 'Unknown')}")
+        elif self.args.slm_data_dir:
             print_rank0("Data mode: Rho-1 SLM pre-scored shards")
             print_rank0(f"  SLM dir: {self.args.slm_data_dir}")
             print_rank0(f"  SLM keep ratio: {self.args.slm_keep_ratio}")
@@ -1522,6 +1603,9 @@ class Trainer:
 
         for step in range(start_step, self.args.num_iterations + 1):
             last_step = step == self.args.num_iterations
+            stop_now = last_step or (
+                self.args.stop_at_step > 0 and step >= self.args.stop_at_step
+            )
 
             # Reset timing after first 10 steps
             if step == 10:
@@ -1532,7 +1616,7 @@ class Trainer:
             timed_steps = max(1, step - 10) if step > 10 else 1
 
             # Validation step
-            if last_step or (
+            if stop_now or (
                 self.args.val_loss_every > 0 and step % self.args.val_loss_every == 0
             ):
                 torch.cuda.synchronize()
@@ -1553,7 +1637,7 @@ class Trainer:
                 t0 = time.time()
 
             # Checkpoint saving
-            should_save = last_step or (
+            should_save = stop_now or (
                 self.args.save_every > 0 and step % self.args.save_every == 0
             )
             if should_save:
@@ -1573,7 +1657,7 @@ class Trainer:
                     torch.cuda.synchronize()
                     t0 = time.time()
 
-            if last_step:
+            if stop_now:
                 break
 
             # Reconfigure loader if context_schedule switches on this step
@@ -1666,6 +1750,8 @@ def main():
                         help="Path to checkpoint to branch a fresh cooldown from (resets scheduler and dataloader; ignored when --resume/--auto_resume finds a checkpoint)")
     parser.add_argument("--no_init_optimizer", action="store_true",
                         help="When using --init_from, load model weights only and start with a fresh optimizer")
+    parser.add_argument("--optimizer", type=str, default=None,
+                        help="Explicit optimizer override (e.g. AdamW for SFT); overrides model_config and JSON optimizer_name")
 
     # Get default hyperparameters and add them to argument parser
     hyperparams = Hyperparameters()
@@ -1724,6 +1810,9 @@ def main():
     for field_name in hyperparams.__dataclass_fields__.keys():
         if hasattr(args, field_name):
             setattr(hyperparams, field_name, getattr(args, field_name))
+    if args.optimizer:
+        hyperparams._cli_optimizer_override = args.optimizer
+        hyperparams.optimizer_name = args.optimizer
 
     # Handle auto_resume before creating trainer (to find existing checkpoint)
     resume_checkpoint = args.resume

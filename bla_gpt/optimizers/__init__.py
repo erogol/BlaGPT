@@ -76,7 +76,7 @@ def describe_update_paths(
             path = "sgd_m"
         elif "momentum_buffer" in state:
             path = "aurora"
-        elif "moment1" in state:
+        elif "moment1" in state or "exp_avg" in state:
             path = "adamw"
         else:
             path = "none"
@@ -327,6 +327,48 @@ def get_optimizer(
             for p in g["params"]:
                 opt.state[p]["use_aurora"] = False
         return opt
+    elif optimizer_name.lower() == "adamw":
+        valid_keys = {
+            "betas",
+            "eps",
+            "weight_decay",
+            "amsgrad",
+            "fused",
+            "foreach",
+            "capturable",
+            "differentiable",
+        }
+        adamw_kwargs = {k: v for k, v in (optimizer_params or {}).items() if k in valid_keys}
+        if "betas" in adamw_kwargs and isinstance(adamw_kwargs["betas"], list):
+            adamw_kwargs["betas"] = tuple(adamw_kwargs["betas"])
+        wd = float(adamw_kwargs.pop("weight_decay", 0.01))
+        if model is not None:
+            decay_params = []
+            nodecay_params = []
+            seen = set()
+            for name, p in model.named_parameters():
+                if not p.requires_grad or id(p) in seen:
+                    continue
+                seen.add(id(p))
+                if (
+                    p.ndim < 2
+                    or name.endswith(".bias")
+                    or "embed" in name
+                    or "wte" in name
+                    or "lm_head" in name
+                    or "norm" in name
+                    or getattr(p, "_no_weight_decay", False)
+                ):
+                    nodecay_params.append(p)
+                else:
+                    decay_params.append(p)
+            param_groups = []
+            if decay_params:
+                param_groups.append({"params": decay_params, "weight_decay": wd})
+            if nodecay_params:
+                param_groups.append({"params": nodecay_params, "weight_decay": 0.0})
+            return torch.optim.AdamW(param_groups, lr=lr, **adamw_kwargs)
+        return torch.optim.AdamW(parameters, lr=lr, weight_decay=wd, **adamw_kwargs)
     elif optimizer_name.lower() == "biclip":
         from optimizers.bliclip import BiClipSGD_Full
         return BiClipSGD_Full(parameters, lr=lr, **optimizer_params)
