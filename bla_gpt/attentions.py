@@ -79,10 +79,12 @@ class Rotary(torch.nn.Module):
         self.register_buffer("cos", freqs.cos().float(), persistent=False)
         self.register_buffer("sin", freqs.sin().float(), persistent=False)
 
-    def forward(self, x):
-        return self.cos[None, : x.size(-3), None, :], self.sin[
-            None, : x.size(-3), None, :
-        ]
+    def forward(self, x, position_ids=None):
+        if position_ids is None:
+            return self.cos[None, : x.size(-3), None, :], self.sin[
+                None, : x.size(-3), None, :
+            ]
+        return self.cos[position_ids][:, :, None, :], self.sin[position_ids][:, :, None, :]
 
 
 def hisa_thresholds(base, head_dim, angle_deg):
@@ -149,6 +151,91 @@ def hisa_attention(q, k, v, L, Lmax, sink=None):
     return y.to(o.dtype)
 
 
+def hisa_attention_cached(
+    q,
+    k,
+    v,
+    L,
+    Lmax,
+    pos_q,
+    pos_k,
+    sink=None,
+    key_padding_mask=None,
+    sink_indices=None,
+):
+    """Exact HiSA attention supporting KV cache (T_q <= T_k), RoPE offsets, GOAT sink, and left-padding."""
+    B, H, T_q, d = q.shape
+    T_k = k.size(2)
+    # Fast path: unpadded prefill on CUDA uses the existing Triton kernel
+    if (
+        q.is_cuda
+        and key_padding_mask is None
+        and sink_indices is None
+        and T_q == T_k
+        and T_q > 1
+        and int(pos_q[0, 0].item()) == 0
+    ):
+        return hisa_attention(q, k, v, L, Lmax, sink=sink)
+
+    P = d // 2
+    # Distance matrix D: [B_pos, T_q, T_k]
+    D = pos_q[:, :, None] - pos_k[:, None, :]
+
+    if T_q == 1:
+        # Fast vectorized single-token decode: O(T_k * d) with zero Python loop over P
+        q1 = q[..., :P].float()  # [B, H, 1, P]
+        q2 = q[..., P:].float()
+        k1 = k[..., :P].float()  # [B, H, T_k, P]
+        k2 = k[..., P:].float()
+        prod = q1 * k1 + q2 * k2  # [B, H, T_k, P]
+        D_1 = D[:, 0, :]  # [B_pos, T_k]
+        pair_mask = (D_1[..., None] >= 0) & (D_1[..., None] < L)  # [B_pos, T_k, P]
+        s = (prod * pair_mask[:, None, :, :].to(prod.dtype)).sum(dim=-1) / math.sqrt(d)
+        s = s.unsqueeze(2)  # [B, H, 1, T_k]
+    else:
+        # Multi-token prefill / chunked decode:
+        # Group all low-frequency pairs whose threshold exceeds max_D into one matmul,
+        # and loop only over the high-frequency pairs with active distance cutoffs.
+        s = torch.zeros(B, H, T_q, T_k, device=q.device, dtype=torch.float32)
+        max_d = int(D.max().item()) if D.numel() > 0 else 0
+        causal_mask = (D >= 0).unsqueeze(1)  # [B_pos, 1, T_q, T_k]
+        qf = q.float()
+        kf = k.float()
+        L_cpu = L.tolist()
+        full_pairs = [l for l, lim in enumerate(L_cpu) if lim > max_d]
+        if full_pairs:
+            idx_full = full_pairs + [l + P for l in full_pairs]
+            part_full = qf[..., idx_full] @ kf[..., idx_full].transpose(-2, -1)
+            s = s + part_full * causal_mask.to(s.dtype)
+        for l, lim in enumerate(L_cpu):
+            if lim <= max_d:
+                idx = [l, l + P]
+                part = qf[..., idx] @ kf[..., idx].transpose(-2, -1)
+                pair_keep = ((D >= 0) & (D < lim)).unsqueeze(1)
+                s = s + part * pair_keep.to(s.dtype)
+        s = s / math.sqrt(d)
+
+    if sink is not None:
+        if sink_indices is None:
+            s[:, :, :, 0] = s[:, :, :, 0] + sink.float()[None, :, None]
+        else:
+            b_idx = torch.arange(B, device=s.device)
+            s[b_idx, :, :, sink_indices] = (
+                s[b_idx, :, :, sink_indices] + sink.float()[None, :, None]
+            )
+
+    keep = ((D >= 0) & (D < Lmax)).unsqueeze(1)  # [B_pos, 1, T_q, T_k]
+    if key_padding_mask is not None:
+        keep = keep & key_padding_mask[:, None, None, :]
+
+    all_masked = ~keep.any(dim=-1, keepdim=True)
+    s = s.masked_fill(~keep, float("-inf"))
+    s = torch.where(all_masked, torch.zeros_like(s), s)
+    attn = torch.softmax(s, dim=-1)
+    attn = attn * (~all_masked).to(attn.dtype)
+    return (attn @ v.float()).to(v.dtype)
+
+
 class SimplifiedRotary(torch.nn.Module):
     """Simplified RoPE using concatenation instead of 2D rotations.
 
@@ -174,9 +261,11 @@ class SimplifiedRotary(torch.nn.Module):
         self.register_buffer("cos", freqs.cos().float(), persistent=False)
         self.register_buffer("sin", freqs.sin().float(), persistent=False)
 
-    def forward(self, x):
+    def forward(self, x, position_ids=None):
         # Slice to sequence length (same indexing as standard Rotary)
-        return self.cos[None, : x.size(-3), None, :], self.sin[None, : x.size(-3), None, :]
+        if position_ids is None:
+            return self.cos[None, : x.size(-3), None, :], self.sin[None, : x.size(-3), None, :]
+        return self.cos[position_ids][:, :, None, :], self.sin[position_ids][:, :, None, :]
 
 
 #
@@ -402,7 +491,17 @@ class Attention(nn.Module):
         # Output projection
         self.c_proj = nn.Linear(config.n_embd, config.n_embd, bias=config.bias)
 
-    def forward(self, x, q=None, mask=None, x_k=None, x_v=None):
+    def forward(
+        self,
+        x,
+        q=None,
+        mask=None,
+        x_k=None,
+        x_v=None,
+        kv_cache=None,
+        layer_idx=None,
+        step_ctx=None,
+    ):
         B, T, C = x.size()
         T_q = q.size(1) if q is not None else T
 
@@ -428,10 +527,30 @@ class Attention(nn.Module):
         if hasattr(self, "q_norm"):
             q, k = self._apply_norm(q, k)
 
+        pos_ids = step_ctx.pos_q if step_ctx is not None else None
         if hasattr(self, "rotary"):
-            q, k = self._apply_rotary(q, k, T_q, T)
+            q, k = self._apply_rotary(q, k, T_q, T, position_ids=pos_ids)
         elif hasattr(self, "rel_pos_emb"):
             q, k = self._apply_relative_pos(q, k, T_q, T)
+
+        if kv_cache is not None:
+            q = q.transpose(1, 2)
+            k = k.transpose(1, 2)
+            v = v.transpose(1, 2)
+            v = self._apply_v_norm(v)
+            if self.rove:
+                v = self._apply_rove_value(v, T, position_ids=pos_ids)
+            v_curr = v
+            k, v = kv_cache.update_kv(layer_idx, k, v, step_ctx)
+            n_rep = self.n_head // self.n_kv_head
+            if n_rep > 1:
+                k = k.repeat_interleave(n_rep, dim=1)
+                v = v.repeat_interleave(n_rep, dim=1)
+                v_curr = v_curr.repeat_interleave(n_rep, dim=1)
+            y = self._cached_attention(q, k, v, step_ctx, v_curr=v_curr)
+            if self.rove:
+                y = self._apply_rove_output_inverse(y, T_q, position_ids=pos_ids)
+            return self._project_output(y, B, T_q, C)
 
         # Prepare attention inputs
         q, k, v = self._prepare_qkv(q, k, v)
@@ -537,35 +656,39 @@ class Attention(nn.Module):
             v = self.v_norm(v)
         return v
 
-    def _apply_rotary(self, q, k, T_q, T):
-        cos, sin = self.rotary(q)
+    def _apply_rotary(self, q, k, T_q, T, position_ids=None):
+        cos, sin = self.rotary(q, position_ids=position_ids)
         q = self.apply_rope_fn(q, cos, sin)
         # Recompute cos/sin for k only if sequence lengths differ
-        cos, sin = self.rotary(k) if T_q != T else (cos, sin)
+        cos, sin = self.rotary(k, position_ids=position_ids) if T_q != T else (cos, sin)
         k = self.apply_rope_fn(k, cos, sin)
         return q, k
 
-    def _rove_cos_sin(self, T, device):
+    def _rove_cos_sin(self, T, device, position_ids=None):
         # RoVE cos/sin shaped for (B, n_head, T, head_dim) layout, i.e. after
         # _prepare_qkv has moved the head axis to dim 1 and the sequence axis
         # to dim 2. self.rove_rotary stores plain (max_seq_len, head_dim/2)
         # buffers; reshape here instead of calling the module's own forward
         # (which assumes the pre-transpose (B, T, H, D) layout).
-        cos = self.rove_rotary.cos[:T].to(device)
-        sin = self.rove_rotary.sin[:T].to(device)
-        return cos[None, None, :, :], sin[None, None, :, :]
+        if position_ids is None:
+            cos = self.rove_rotary.cos[:T].to(device)
+            sin = self.rove_rotary.sin[:T].to(device)
+            return cos[None, None, :, :], sin[None, None, :, :]
+        cos = self.rove_rotary.cos.to(device)[position_ids]
+        sin = self.rove_rotary.sin.to(device)[position_ids]
+        return cos[:, None, :, :], sin[:, None, :, :]
 
-    def _apply_rove_value(self, v, T):
+    def _apply_rove_value(self, v, T, position_ids=None):
         # Rotate each value by its own (source/key) position, using the
         # standard RoPE 2D-rotation convention.
-        cos, sin = self._rove_cos_sin(T, v.device)
+        cos, sin = self._rove_cos_sin(T, v.device, position_ids=position_ids)
         return apply_rotary_emb(v, cos, sin)
 
-    def _apply_rove_output_inverse(self, y, T_q):
+    def _apply_rove_output_inverse(self, y, T_q, position_ids=None):
         # Apply the inverse of the query-position rotation to the attention
         # output. The RoPE rotation R(theta) is orthogonal, so
         # R(theta)^-1 == R(theta)^T == apply_rotary_emb(..., cos, -sin).
-        cos, sin = self._rove_cos_sin(T_q, y.device)
+        cos, sin = self._rove_cos_sin(T_q, y.device, position_ids=position_ids)
         return apply_rotary_emb(y, cos, -sin)
 
     def _apply_relative_pos(self, q, k, T_q, T):
@@ -649,6 +772,57 @@ class Attention(nn.Module):
         att = self.attn_dropout(att)
         return att @ v
 
+    def _cached_attention(self, q, k, v, step_ctx, v_curr=None):
+        if self.hisa:
+            return hisa_attention_cached(
+                q,
+                k,
+                v,
+                self.hisa_L,
+                self.hisa_Lmax,
+                step_ctx.pos_q,
+                step_ctx.pos_k,
+                sink=None,
+                key_padding_mask=step_ctx.key_padding_mask,
+                sink_indices=step_ctx.sink_indices,
+            )
+        T_q = q.size(2)
+        if (
+            self.flash
+            and self.soft_cap == 0
+            and not self.use_softpick
+            and not hasattr(self, "grape_bias")
+            and step_ctx.key_padding_mask is None
+            and T_q == 1
+        ):
+            return F.scaled_dot_product_attention(
+                q, k, v, attn_mask=None, dropout_p=0.0, is_causal=False
+            )
+        D = step_ctx.pos_q[:, :, None] - step_ctx.pos_k[:, None, :]
+        keep = (D >= 0).unsqueeze(1)
+        if step_ctx.key_padding_mask is not None:
+            keep = keep & step_ctx.key_padding_mask[:, None, None, :]
+        all_masked = ~keep.any(dim=-1, keepdim=True)
+        if (
+            self.flash
+            and self.soft_cap == 0
+            and not self.use_softpick
+            and not hasattr(self, "grape_bias")
+        ):
+            safe_keep = keep | all_masked
+            y = F.scaled_dot_product_attention(
+                q, k, v, attn_mask=safe_keep, dropout_p=0.0, is_causal=False
+            )
+            return y * (~all_masked).to(y.dtype)
+        att = (q @ k.transpose(-2, -1)) * (1.0 / math.sqrt(k.size(-1)))
+        if self.soft_cap > 0:
+            att = soft_cap(att, self.soft_cap)
+        att = att.masked_fill(~keep, float("-inf"))
+        att = torch.where(all_masked, torch.zeros_like(att), att)
+        att = softpick(att, dim=-1) if self.use_softpick else F.softmax(att, dim=-1)
+        att = att * (~all_masked).to(att.dtype)
+        return att @ v
+
     def _project_output(self, y, B, T_q, C):
         y = y.transpose(1, 2).contiguous().view(B, T_q, C)
         return self.resid_dropout(self.c_proj(y))
@@ -677,6 +851,10 @@ class ExclusiveSelfAttention(Attention):
     def _manual_attention(self, q, k, v, T_q, T):
         y = super()._manual_attention(q, k, v, T_q, T)
         return self._apply_exclusion(y, v)
+
+    def _cached_attention(self, q, k, v, step_ctx, v_curr=None):
+        y = super()._cached_attention(q, k, v, step_ctx, v_curr=v_curr)
+        return self._apply_exclusion(y, v if v_curr is None else v_curr)
 
 
 
@@ -734,6 +912,61 @@ class GOATSinkAttention(ExclusiveSelfAttention):
         att = self.attn_dropout(att)
         y = att @ v
         return self._apply_exclusion(y, v)
+
+    def _cached_attention(self, q, k, v, step_ctx, v_curr=None):
+        if self.hisa:
+            if hasattr(self, "grape_bias"):
+                raise ValueError("hisa=True does not support grape_bias")
+            y = hisa_attention_cached(
+                q,
+                k,
+                v,
+                self.hisa_L,
+                self.hisa_Lmax,
+                step_ctx.pos_q,
+                step_ctx.pos_k,
+                sink=self.sink_prior,
+                key_padding_mask=step_ctx.key_padding_mask,
+                sink_indices=step_ctx.sink_indices,
+            )
+            return self._apply_exclusion(y, v if v_curr is None else v_curr)
+        B, H, T_q, _ = q.shape
+        T_k = k.size(2)
+        D = step_ctx.pos_q[:, :, None] - step_ctx.pos_k[:, None, :]
+        keep = (D >= 0).unsqueeze(1)
+        if step_ctx.key_padding_mask is not None:
+            keep = keep & step_ctx.key_padding_mask[:, None, None, :]
+        all_masked = ~keep.any(dim=-1, keepdim=True)
+        B_m = (
+            B
+            if (step_ctx.sink_indices is not None or step_ctx.key_padding_mask is not None)
+            else 1
+        )
+        mask = torch.zeros(B_m, H, T_q, T_k, device=q.device, dtype=q.dtype)
+        mask.masked_fill_(~keep, float("-inf"))
+        if step_ctx.sink_indices is None:
+            mask[:, :, :, 0] = mask[:, :, :, 0] + self.sink_prior[None, :, None].to(q.dtype)
+        else:
+            b_idx = torch.arange(B, device=q.device)
+            mask[b_idx, :, :, step_ctx.sink_indices] = (
+                mask[b_idx, :, :, step_ctx.sink_indices]
+                + self.sink_prior[None, :, None].to(q.dtype)
+            )
+        mask = torch.where(all_masked, torch.zeros_like(mask), mask)
+        if self.flash and self.soft_cap == 0 and not self.use_softpick:
+            y = F.scaled_dot_product_attention(
+                q, k, v, attn_mask=mask, dropout_p=0.0, is_causal=False
+            )
+            y = y * (~all_masked).to(y.dtype)
+        else:
+            att = (q @ k.transpose(-2, -1)) * (1.0 / math.sqrt(k.size(-1)))
+            if self.soft_cap > 0:
+                att = soft_cap(att, self.soft_cap)
+            att = att + mask
+            att = softpick(att, dim=-1) if self.use_softpick else F.softmax(att, dim=-1)
+            att = att * (~all_masked).to(att.dtype)
+            y = att @ v
+        return self._apply_exclusion(y, v if v_curr is None else v_curr)
 
 class MultiHeadLatentAttention(Attention):
     def __init__(self, config):
@@ -1557,9 +1790,28 @@ class ComposableGatedAttention(GOATSinkAttention):
         nn.init.zeros_(self.gate_proj.weight)
         self._x_input = None
 
-    def forward(self, x, q=None, mask=None, x_k=None, x_v=None):
+    def forward(
+        self,
+        x,
+        q=None,
+        mask=None,
+        x_k=None,
+        x_v=None,
+        kv_cache=None,
+        layer_idx=None,
+        step_ctx=None,
+    ):
         self._x_input = x
-        return super().forward(x, q, mask, x_k=x_k, x_v=x_v)
+        return super().forward(
+            x,
+            q,
+            mask,
+            x_k=x_k,
+            x_v=x_v,
+            kv_cache=kv_cache,
+            layer_idx=layer_idx,
+            step_ctx=step_ctx,
+        )
 
     def _flash_attention(self, q, k, v):
         y = super()._flash_attention(q, k, v)
@@ -1567,6 +1819,10 @@ class ComposableGatedAttention(GOATSinkAttention):
 
     def _manual_attention(self, q, k, v, T_q, T):
         y = super()._manual_attention(q, k, v, T_q, T)
+        return self._apply_gate(y)
+
+    def _cached_attention(self, q, k, v, step_ctx, v_curr=None):
+        y = super()._cached_attention(q, k, v, step_ctx, v_curr=v_curr)
         return self._apply_gate(y)
 
     def _apply_gate(self, y):
