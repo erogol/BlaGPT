@@ -31,10 +31,12 @@ from data_loaders import (
     HFDatasetConfig,
     CachedHFValidationLoader,
     SLMShardDataLoader,
+    TokenShardDataLoader,
     SFTPackedDataLoader,
     SFTBucketedDataLoader,
     print_rank0,
 )
+from losses import extract_teacher_topk_logprobs
 from tokenizers_config import TokenizerConfig, TokenizerWrapper
 
 # Set environment variables
@@ -381,6 +383,32 @@ class Hyperparameters(Coqpit):
         default=1.0,
         metadata={"help": "Fraction of highest excess-loss tokens kept during SLM training (e.g. 0.60; 1.0 disables masking)"}
     )
+    # Pre-tokenized uint16 binary shards (e.g. 20B mid-training mix without ref_loss)
+    token_shard_data_dir: Optional[str] = field(
+        default=None,
+        metadata={"help": "Directory containing uint16 token shards (shard_XXXX_tokens.bin)"}
+    )
+    # Online token-level logit distillation (frozen teacher, top-K + tail mass KL)
+    kd_teacher_model: Optional[str] = field(
+        default=None,
+        metadata={"help": "HuggingFace teacher model ID/path for online logit distillation (e.g. HuggingFaceTB/SmolLM2-1.7B)"}
+    )
+    kd_alpha: float = field(
+        default=0.5,
+        metadata={"help": "KD loss weight in (1 - kd_alpha) * CE + kd_alpha * T^2 * KL (active only when kd_teacher_model is set)"}
+    )
+    kd_temperature: float = field(
+        default=1.0,
+        metadata={"help": "Softmax temperature for online logit distillation"}
+    )
+    kd_topk: int = field(
+        default=256,
+        metadata={"help": "Number of top teacher logits used for top-K + tail-mass KL distillation"}
+    )
+    kd_chunk_tokens: int = field(
+        default=2048,
+        metadata={"help": "Chunk size (tokens) for teacher lm_head top-K projection to limit VRAM"}
+    )
     # Packed SFT binary shards (assistant-only mask + optional pretraining replay)
     sft_data_dir: Optional[str] = field(
         default=None,
@@ -689,6 +717,8 @@ class Trainer:
         cli_optimizer_override = getattr(self.args, "_cli_optimizer_override", None)
         overridden_params = []
         for key, value in self.model_config.to_dict().items():
+            if key in ("kd_alpha", "kd_temperature"):
+                continue
             if hasattr(self.args, key):
                 old_value = getattr(self.args, key)
                 if old_value != value:
@@ -716,6 +746,16 @@ class Trainer:
             self.args.slm_keep_ratio = cli_slm_keep_ratio
         if hasattr(self.model_config, "slm_keep_ratio"):
             self.model_config.slm_keep_ratio = self.args.slm_keep_ratio
+
+        # Propagate online KD settings only when kd_teacher_model is configured
+        if getattr(self.args, "kd_teacher_model", None):
+            if hasattr(self.model_config, "kd_alpha"):
+                self.model_config.kd_alpha = float(self.args.kd_alpha)
+            if hasattr(self.model_config, "kd_temperature"):
+                self.model_config.kd_temperature = float(self.args.kd_temperature)
+        else:
+            if hasattr(self.model_config, "kd_alpha"):
+                self.model_config.kd_alpha = 0.0
 
         # Log overridden parameters (only on master process)
         if overridden_params and self.is_master:
@@ -767,6 +807,41 @@ class Trainer:
         self.ctx = autocast(
             device_type="cuda", dtype=torch.bfloat16 if self.args.precision == "bfloat16" else torch.float32
         )
+        self.kd_teacher = None
+        self._setup_kd_teacher()
+
+    def _setup_kd_teacher(self):
+        """Load frozen HuggingFace teacher model for online token-level logit KD."""
+        teacher_id = getattr(self.args, "kd_teacher_model", None)
+        if not teacher_id:
+            self.kd_teacher = None
+            return
+        from transformers import AutoModelForCausalLM
+
+        if self.is_master:
+            print_rank0(
+                f"Loading frozen KD teacher: {teacher_id} "
+                f"(alpha={self.args.kd_alpha}, T={self.args.kd_temperature}, topk={self.args.kd_topk})"
+            )
+        teacher = AutoModelForCausalLM.from_pretrained(
+            teacher_id,
+            torch_dtype=torch.bfloat16 if torch.cuda.is_available() else torch.float32,
+        )
+        teacher.eval()
+        for p in teacher.parameters():
+            p.requires_grad_(False)
+        if torch.cuda.is_available():
+            teacher = teacher.cuda()
+        teacher_vocab = getattr(getattr(teacher, "config", None), "vocab_size", None)
+        student_vocab = getattr(self.model_config, "vocab_size", None)
+        if teacher_vocab is not None and student_vocab is not None and int(teacher_vocab) != int(student_vocab):
+            raise ValueError(
+                f"KD teacher vocab_size ({teacher_vocab}) does not match student vocab_size ({student_vocab})"
+            )
+        self.kd_teacher = teacher
+        if self.is_master:
+            n_params = sum(p.numel() for p in teacher.parameters())
+            print_rank0(f"✓ Frozen KD teacher ready ({n_params / 1e6:.2f}M params, vocab={teacher_vocab})")
 
     def setup_optimization(self):
         """Initialize optimizer and learning rate scheduler."""
@@ -801,6 +876,8 @@ class Trainer:
             self._setup_sft_loaders()
         elif self.args.slm_data_dir:
             self._setup_slm_loaders()
+        elif self.args.token_shard_data_dir:
+            self._setup_token_shard_loaders()
         elif self.args.use_hf_streaming:
             self._setup_hf_streaming_loaders()
         elif self.args.byte_level_training:
@@ -997,6 +1074,101 @@ class Trainer:
         if self.is_master:
             print_rank0(
                 f"  SLM shards: {len(self.train_loader.token_files)} "
+                f"({self.train_loader.total_blocks:,} blocks, {self.train_loader.ntok_total:,} tokens)"
+            )
+            print_rank0(f"  Validation sets: {list(self.val_loaders.keys())}")
+
+    def _setup_token_shard_loaders(self):
+        """Set up pre-tokenized uint16 shard training loader + dual validation loaders."""
+        if self.is_master:
+            print_rank0("Setting up pre-tokenized uint16 shard data loader...")
+            print_rank0(f"  Token shard dir: {self.args.token_shard_data_dir}")
+
+        self.train_loader = TokenShardDataLoader(
+            self.args.token_shard_data_dir,
+            self.args.device_batch_size,
+            self.args.sequence_length,
+            self.rank,
+            self.world_size,
+        )
+
+        # Validation: reuse dual cached HF validation loaders when configured, else binary shards
+        if self.args.use_hf_streaming or self.args.hf_cache_val_tokens:
+            self.tokenizer = TokenizerWrapper(
+                TokenizerConfig(
+                    backend=self.args.tokenizer_backend,
+                    name=self.args.tokenizer_name,
+                )
+            )
+            val_dataset = self.args.hf_val_dataset or self.args.hf_dataset
+            val_config_name = self.args.hf_val_dataset_config or self.args.hf_dataset_config
+            val_config = HFDatasetConfig(
+                dataset_name=val_dataset,
+                dataset_config=val_config_name,
+                split=self.args.hf_val_split,
+                text_column=self.args.hf_text_column,
+                shuffle_buffer_size=0,
+                seed=self.args.seed,
+                take_samples=self.args.hf_val_samples,
+                cache_tokens=True,
+                cache_dir=self.args.hf_val_cache_dir,
+                prefetch_batches=0,
+                max_retries=self.args.hf_max_retries,
+                retry_base_delay=self.args.hf_retry_base_delay,
+                retry_max_delay=self.args.hf_retry_max_delay,
+            )
+            self.val_loader = CachedHFValidationLoader(
+                val_config,
+                self.tokenizer,
+                self.args.device_batch_size,
+                self.args.sequence_length,
+                self.rank,
+                self.world_size,
+                self.args.tokenizer_backend,
+                self.args.tokenizer_name,
+            )
+            self.val_loaders: Dict[str, Any] = {self.args.hf_val_name: self.val_loader}
+
+            if self.args.hf_val2_dataset:
+                val2_config = HFDatasetConfig(
+                    dataset_name=self.args.hf_val2_dataset,
+                    dataset_config=self.args.hf_val2_dataset_config,
+                    split=self.args.hf_val2_split,
+                    text_column=self.args.hf_val2_text_column,
+                    shuffle_buffer_size=0,
+                    seed=self.args.seed,
+                    take_samples=self.args.hf_val2_samples,
+                    cache_tokens=True,
+                    cache_dir=self.args.hf_val_cache_dir,
+                    prefetch_batches=0,
+                    max_retries=self.args.hf_max_retries,
+                    retry_base_delay=self.args.hf_retry_base_delay,
+                    retry_max_delay=self.args.hf_retry_max_delay,
+                )
+                self.val_loaders[self.args.hf_val2_name] = CachedHFValidationLoader(
+                    val2_config,
+                    self.tokenizer,
+                    self.args.device_batch_size,
+                    self.args.sequence_length,
+                    self.rank,
+                    self.world_size,
+                    self.args.tokenizer_backend,
+                    self.args.tokenizer_name,
+                )
+        else:
+            self.val_loader = DistributedDataLoader(
+                self.args.input_val_bin,
+                self.args.device_batch_size,
+                self.args.sequence_length,
+                self.rank,
+                self.world_size,
+                byte_level_training=self.args.byte_level_training,
+            )
+            self.val_loaders = {"val": self.val_loader}
+
+        if self.is_master:
+            print_rank0(
+                f"  Token shards: {len(self.train_loader.token_files)} "
                 f"({self.train_loader.total_blocks:,} blocks, {self.train_loader.ntok_total:,} tokens)"
             )
             print_rank0(f"  Validation sets: {list(self.val_loaders.keys())}")
@@ -1636,24 +1808,31 @@ class Trainer:
             with sync_ctx:
                 with self.ctx:
                     if is_prefix_slice and active_seq_len < x.size(1):
+                        x_eff = x[:, :active_seq_len].contiguous()
                         y_eff = y[:, :active_seq_len].contiguous()
-                        if ref_loss is not None:
-                            logits, loss = self.model(
-                                x[:, :active_seq_len].contiguous(),
-                                y_eff,
-                                ref_loss=ref_loss[:, :active_seq_len].contiguous(),
-                            )
-                        else:
-                            logits, loss = self.model(
-                                x[:, :active_seq_len].contiguous(),
-                                y_eff,
-                            )
+                        ref_eff = ref_loss[:, :active_seq_len].contiguous() if ref_loss is not None else None
                     else:
+                        x_eff = x
                         y_eff = y
-                        if ref_loss is not None:
-                            logits, loss = self.model(x, y_eff, ref_loss=ref_loss)
-                        else:
-                            logits, loss = self.model(x, y_eff)
+                        ref_eff = ref_loss
+
+                    kd_teacher_topk = None
+                    kd_teacher = getattr(self, "kd_teacher", None)
+                    if kd_teacher is not None and float(getattr(args_obj, "kd_alpha", 0.0)) > 0.0:
+                        kd_teacher_topk = extract_teacher_topk_logprobs(
+                            kd_teacher,
+                            x_eff,
+                            topk=int(getattr(args_obj, "kd_topk", 256)),
+                            temperature=float(getattr(args_obj, "kd_temperature", 1.0)),
+                            chunk_tokens=int(getattr(args_obj, "kd_chunk_tokens", 2048)),
+                        )
+
+                    fwd_kwargs = {}
+                    if ref_eff is not None:
+                        fwd_kwargs["ref_loss"] = ref_eff
+                    if kd_teacher_topk is not None:
+                        fwd_kwargs["kd_teacher_topk"] = kd_teacher_topk
+                    logits, loss = self.model(x_eff, y_eff, **fwd_kwargs)
                     if isinstance(loss, dict):
                         if i == self.train_accumulation_steps:
                             raw_metrics = {k: v for k, v in loss.items() if k != "total"}

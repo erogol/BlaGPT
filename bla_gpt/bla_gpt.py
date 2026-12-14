@@ -19,7 +19,7 @@ from attentions import (Attention, ComposableGatedAttention, DilatedAttention, E
                         MultiheadDiffAttn, MultiheadDiffAttnv2, MultiHeadLatentAttention,
                         MultiTokenAttention, PattentionSelfAttention, soft_cap)
 from coqpit import Coqpit
-from losses import compute_fsp_loss, compute_top_loss, compute_z_loss
+from losses import compute_fsp_loss, compute_top_loss, compute_topk_kl_loss, compute_z_loss
 from mlps import (MLP, GeGLU_MLP, Maxout_MLP, Negout_MLP, PolyNorm_MLP,
                   PolyReLU_MLP, Primer_MLP, STEM_MLP, SwiGLU_MLP, tapered_mlp_dims)
 from modules.canon_layer import CanonLayer
@@ -233,6 +233,8 @@ class GPTConfig(Coqpit):
 
     z_loss_weight: float = 0.0  # 1e-4 from deepmind paper
     slm_keep_ratio: float = 1.0  # Rho-1 SLM: fraction of highest excess-loss tokens kept during training (1.0 = disabled)
+    kd_alpha: float = 0.0  # Online logit KD weight in (1 - alpha) * CE + alpha * T^2 * KL (0.0 = disabled)
+    kd_temperature: float = 1.0  # Softmax temperature for online logit KD
 
     # optimizer - overriding Hyperparameters
     optimizer_name: str = (
@@ -1258,6 +1260,7 @@ class GPT(nn.Module):
         kv_cache=None,
         use_cache=False,
         attention_mask=None,
+        kd_teacher_topk=None,
     ):
         device = idx.device
         b, t = idx.size()
@@ -1543,6 +1546,22 @@ class GPT(nn.Module):
                 # Initialize total loss with NTP loss
                 total_loss = ntp_loss
 
+                # Online token-level logit distillation (top-K + tail mass KL)
+                kd_alpha = float(getattr(self.config, "kd_alpha", 0.0))
+                if self.training and kd_teacher_topk is not None and kd_alpha > 0.0:
+                    teacher_topk_idx, teacher_topk_logp = kd_teacher_topk
+                    kd_t = float(getattr(self.config, "kd_temperature", 1.0))
+                    kl_loss = compute_topk_kl_loss(
+                        logits,
+                        targets,
+                        teacher_topk_idx,
+                        teacher_topk_logp,
+                        temperature=kd_t,
+                    )
+                    total_loss = (1.0 - kd_alpha) * ntp_loss + kd_alpha * (kd_t * kd_t) * kl_loss
+                    aux_losses["ce_loss"] = ntp_loss
+                    aux_losses["kl_loss"] = kl_loss
+
                 # Add TOP loss if enabled
                 top_loss = compute_top_loss(self, x, idx, targets)
                 if top_loss is not None:
@@ -1562,6 +1581,9 @@ class GPT(nn.Module):
                     z_loss = compute_z_loss(logits)
                     total_loss = total_loss + self.config.z_loss_weight * z_loss
                     aux_losses["z_loss"] = z_loss
+
+                if self.training and kd_teacher_topk is not None and kd_alpha > 0.0:
+                    aux_losses["total_loss"] = total_loss
 
                 # Return loss dictionary only when auxiliary losses are active.
                 # Keep all entries as detached tensors (no .item() inside forward)

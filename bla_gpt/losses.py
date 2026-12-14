@@ -277,3 +277,121 @@ def compute_fsp_loss(model, x, idx, targets):
     denom = valid_mask_f.sum().clamp(min=1.0)
     fsp_loss = (per_position_loss * valid_mask_f).sum() / denom
     return fsp_loss
+
+
+@torch.no_grad()
+def extract_teacher_topk_logprobs(
+    teacher_model,
+    idx: torch.Tensor,
+    topk: int = 256,
+    temperature: float = 1.0,
+    chunk_tokens: int = 2048,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Run a frozen teacher model and extract fp32 top-K log-probabilities per position.
+
+    Uses chunked lm_head projection when ``teacher_model`` exposes ``.model`` and
+    ``.lm_head`` (standard Hugging Face CausalLM layout) to avoid materializing
+    full ``(B * T, V)`` fp32 teacher logits in VRAM.
+
+    Returns:
+        ``(topk_idx, topk_logp)`` of shapes ``(B, T, K_eff)`` with dtypes
+        ``(int64, float32)`` where ``K_eff = min(topk, vocab_size)``.
+    """
+    bsz, seqlen = idx.shape
+    temp = float(temperature)
+    if temp <= 0.0:
+        raise ValueError(f"kd_temperature must be positive, got {temperature}")
+    if topk <= 0:
+        raise ValueError(f"kd_topk must be positive, got {topk}")
+
+    # Fast, low-VRAM path for Hugging Face AutoModelForCausalLM (e.g. SmolLM2-1.7B)
+    if hasattr(teacher_model, "model") and hasattr(teacher_model, "lm_head"):
+        backbone_out = teacher_model.model(idx, use_cache=False)
+        hidden = (
+            backbone_out.last_hidden_state
+            if hasattr(backbone_out, "last_hidden_state")
+            else backbone_out[0]
+        )
+        flat_hidden = hidden.reshape(-1, hidden.size(-1))
+        n_tokens = flat_hidden.size(0)
+        vocab_size = teacher_model.lm_head.out_features
+        k_eff = min(int(topk), int(vocab_size))
+        chunk = max(1, int(chunk_tokens))
+
+        topk_idx = torch.empty((n_tokens, k_eff), device=idx.device, dtype=torch.long)
+        topk_logp = torch.empty((n_tokens, k_eff), device=idx.device, dtype=torch.float32)
+
+        for start in range(0, n_tokens, chunk):
+            end = min(start + chunk, n_tokens)
+            t_logits = teacher_model.lm_head(flat_hidden[start:end]).float() / temp
+            t_lse = torch.logsumexp(t_logits, dim=-1, keepdim=True)
+            t_vals, t_idx = torch.topk(t_logits, k=k_eff, dim=-1)
+            topk_idx[start:end] = t_idx
+            topk_logp[start:end] = t_vals - t_lse
+
+        return topk_idx.view(bsz, seqlen, k_eff), topk_logp.view(bsz, seqlen, k_eff)
+
+    # Generic fallback for arbitrary callable teacher models (e.g. unit tests)
+    out = teacher_model(idx)
+    if hasattr(out, "logits"):
+        t_logits_full = out.logits
+    elif isinstance(out, tuple):
+        t_logits_full = out[0]
+    else:
+        t_logits_full = out
+
+    vocab_size = t_logits_full.size(-1)
+    k_eff = min(int(topk), int(vocab_size))
+    t_scaled = t_logits_full.float() / temp
+    t_lse = torch.logsumexp(t_scaled, dim=-1, keepdim=True)
+    t_vals, t_idx = torch.topk(t_scaled, k=k_eff, dim=-1)
+    return t_idx, t_vals - t_lse
+
+
+def compute_topk_kl_loss(
+    student_logits: torch.Tensor,
+    targets: torch.Tensor,
+    teacher_topk_idx: torch.Tensor,
+    teacher_topk_logp: torch.Tensor,
+    temperature: float = 1.0,
+) -> torch.Tensor:
+    """Compute fp32 top-K + tail-mass forward KL divergence KL(p_teacher || p_student).
+
+    Implements the Gemma 3 / LFM2 truncated top-K + residual tail probability mass
+    approximation over valid positions (``targets != -1``) with zero ``.item()`` calls
+    so ``torch.compile`` stays graph-break free.
+    """
+    vocab_size = student_logits.size(-1)
+    k_eff = teacher_topk_idx.size(-1)
+    temp = float(temperature)
+
+    s_scaled = student_logits.reshape(-1, vocab_size).float() / temp
+    s_lse = torch.logsumexp(s_scaled, dim=-1, keepdim=True)
+
+    idx = teacher_topk_idx.reshape(-1, k_eff)
+    t_logp = teacher_topk_logp.reshape(-1, k_eff).float()
+
+    s_logp = s_scaled.gather(dim=-1, index=idx) - s_lse
+    t_prob = torch.exp(t_logp)
+    kl_top = (t_prob * (t_logp - s_logp)).sum(dim=-1)
+
+    if k_eff < vocab_size:
+        t_log_top_sum = torch.logsumexp(t_logp, dim=-1).clamp(max=0.0)
+        t_tail = (-torch.expm1(t_log_top_sum)).clamp(min=0.0)
+
+        s_log_top_sum = torch.logsumexp(s_logp, dim=-1).clamp(max=-1e-6)
+        s_tail = (-torch.expm1(s_log_top_sum)).clamp(min=1e-12)
+
+        t_tail_logp = torch.log(t_tail.clamp(min=1e-12))
+        s_tail_logp = torch.log(s_tail)
+        kl_tail = torch.where(
+            t_tail > 1e-12,
+            t_tail * (t_tail_logp - s_tail_logp),
+            torch.zeros_like(t_tail),
+        )
+        kl_per_tok = (kl_top + kl_tail).clamp(min=0.0)
+    else:
+        kl_per_tok = kl_top.clamp(min=0.0)
+
+    valid = targets.reshape(-1).ne(-1).to(kl_per_tok.dtype)
+    return (kl_per_tok * valid).sum() / valid.sum().clamp(min=1.0)
