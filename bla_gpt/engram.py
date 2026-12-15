@@ -645,6 +645,7 @@ def create_engram(
     ngram: int = 3,
     vocab_mult: int = 5,
     normalize_tokens: bool = False,
+    table_size: Optional[int] = None,
 ) -> nn.Module:
     """
     Factory function to create an Engram module.
@@ -662,6 +663,7 @@ def create_engram(
     Returns:
         Engram module instance
     """
+    eff_table_size = int(table_size) if table_size is not None and int(table_size) > 0 else vocab_mult * vocab_size
     if variant == "ngram_lambda":
         return NgramLambdaEngram(
             vocab_size=vocab_size,
@@ -675,12 +677,12 @@ def create_engram(
             hidden_size=hidden_size,
             vocab_size=vocab_size,
             ngram_sizes=tuple(range(2, ngram + 1)),
-            table_size=vocab_mult * vocab_size,
+            table_size=eff_table_size,
         )
     elif variant == "minimal":
         return MinimalEngram(
             hidden_size=hidden_size,
-            table_size=vocab_mult * vocab_size,
+            table_size=eff_table_size,
             ngram=ngram,
             vocab_size=vocab_size,
             normalize_tokens=normalize_tokens,

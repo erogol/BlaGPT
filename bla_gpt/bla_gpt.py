@@ -195,6 +195,7 @@ class GPTConfig(Coqpit):
     engram_variant: str = "ngram_lambda"  # "ngram_lambda", "simple", or "minimal"
     engram_ngram: int = 3  # N-gram size (2=bigrams, 3=trigrams, etc.)
     engram_vocab_mult: int = 5  # Hash table size multiplier (table_size = mult * vocab_size)
+    engram_table_size: int = 0  # Optional explicit hash table size (0 = use engram_vocab_mult * vocab_size)
     engram_share_embedding: bool = True  # Share embedding across layers
     engram_normalize_tokens: bool = False  # Normalize tokens to a shared class before n-gram hashing (PR #375 style), reduces hash collisions
 
@@ -936,6 +937,7 @@ class GPT(nn.Module):
                 ngram=config.engram_ngram,
                 vocab_mult=config.engram_vocab_mult,
                 normalize_tokens=config.engram_normalize_tokens,
+                table_size=getattr(config, "engram_table_size", 0) or None,
             )
 
         # U-net long skips (F87): one learnable scalar per encoder/decoder pair

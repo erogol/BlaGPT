@@ -22,7 +22,7 @@ import heapq
 import math
 import torch.nn.functional as F
 from utils import get_model
-from optimizers import describe_update_paths, freeze_engram_table, get_optimizer
+from optimizers import describe_update_paths, freeze_engram_table, freeze_trunk, get_optimizer
 from data_loaders import (
     DataShard,
     ByteDataShard,
@@ -383,10 +383,14 @@ class Hyperparameters(Coqpit):
         default=1.0,
         metadata={"help": "Fraction of highest excess-loss tokens kept during SLM training (e.g. 0.60; 1.0 disables masking)"}
     )
-    # Pre-tokenized uint16 binary shards (e.g. 20B mid-training mix without ref_loss)
+    # Pre-tokenized uint16/uint32 binary shards (e.g. mid-training mix without ref_loss)
     token_shard_data_dir: Optional[str] = field(
         default=None,
-        metadata={"help": "Directory containing uint16 token shards (shard_XXXX_tokens.bin)"}
+        metadata={"help": "Directory containing uint16 or uint32 token shards (shard_XXXX_tokens.bin)"}
+    )
+    token_shard_dtype: Optional[str] = field(
+        default=None,
+        metadata={"help": "Optional token shard dtype override ('uint16' or 'uint32'; default auto-detect from manifest.json)"}
     )
     # Online token-level logit distillation (frozen teacher, top-K + tail mass KL)
     kd_teacher_model: Optional[str] = field(
@@ -433,6 +437,10 @@ class Hyperparameters(Coqpit):
     freeze_engram_table: bool = field(
         default=False,
         metadata={"help": "Freeze the Engram hash embedding table while keeping Engram projection/gating weights trainable"}
+    )
+    freeze_trunk: bool = field(
+        default=False,
+        metadata={"help": "Freeze transformer trunk (blocks, lattice, norms) and train only wte/lm_head + Engram (Stage A tokenizer swap)"}
     )
     global_token_avg_loss: bool = field(
         default=False,
@@ -777,6 +785,20 @@ class Trainer:
         set_seed(self.args.seed)
         self.model = model_cls(self.model_config).cuda()
 
+        if getattr(self.args, "freeze_trunk", False):
+            trainable_names, frozen_names = freeze_trunk(self.model)
+            if self.is_master:
+                trainable_numel = sum(
+                    p.numel() for n, p in self.model.named_parameters() if n in trainable_names
+                )
+                frozen_numel = sum(
+                    p.numel() for n, p in self.model.named_parameters() if n in frozen_names
+                )
+                print_rank0(
+                    f"Frozen trunk ({frozen_numel:,} frozen params, {trainable_numel:,} trainable params): "
+                    f"trainable={trainable_names}"
+                )
+
         if getattr(self.args, "freeze_engram_table", False):
             frozen_names = freeze_engram_table(self.model)
             if self.is_master:
@@ -1090,6 +1112,7 @@ class Trainer:
             self.args.sequence_length,
             self.rank,
             self.world_size,
+            token_dtype=getattr(self.args, "token_shard_dtype", None),
         )
 
         # Validation: reuse dual cached HF validation loaders when configured, else binary shards

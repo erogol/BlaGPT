@@ -94,6 +94,7 @@ class DataShard:
     MAGIC_NUMBER = 20240520
     HEADER_SIZE = 256 * 4
     VERSION = 1
+    VERSION_UINT32 = 2
 
     @staticmethod
     def peek_data_shard(filename: str) -> int:
@@ -108,7 +109,7 @@ class DataShard:
                 "---> HINT: Dataset encoding changed recently, re-run data prepro or refer again to README"
             )
             exit(1)
-        assert header[1] == DataShard.VERSION, "Unsupported version"
+        assert header[1] in (DataShard.VERSION, DataShard.VERSION_UINT32), "Unsupported version"
         return header[2]
 
     @staticmethod
@@ -117,9 +118,10 @@ class DataShard:
         with open(filename, "rb") as f:
             header = np.frombuffer(f.read(DataShard.HEADER_SIZE), dtype=np.int32)
             assert header[0] == DataShard.MAGIC_NUMBER, "Magic number mismatch"
-            assert header[1] == DataShard.VERSION, "Unsupported version"
+            assert header[1] in (DataShard.VERSION, DataShard.VERSION_UINT32), "Unsupported version"
             ntok = header[2]
-            tokens = np.frombuffer(f.read(), dtype=np.uint16)
+            dtype = np.uint32 if header[1] == DataShard.VERSION_UINT32 else np.uint16
+            tokens = np.frombuffer(f.read(), dtype=dtype)
 
         assert len(tokens) == ntok, "Token count mismatch"
         return tokens
@@ -827,8 +829,13 @@ class CachedHFValidationLoader:
             f"{total_utf8_bytes:,} UTF-8 bytes"
         )
 
-        # Convert to numpy array
-        self._tokens = np.array(all_tokens, dtype=np.uint16)
+        # Convert to numpy array (use uint32 for vocab_size > 65535, e.g. Qwen3)
+        use_uint32 = (
+            getattr(self.tokenizer, "vocab_size", 0) > 65535
+            or (len(all_tokens) > 0 and max(all_tokens) > 65535)
+        )
+        tok_dtype = np.uint32 if use_uint32 else np.uint16
+        self._tokens = np.array(all_tokens, dtype=tok_dtype)
         self.ntok_total = len(self._tokens)
         self.total_utf8_bytes = total_utf8_bytes
         self.num_docs = sample_count
@@ -845,7 +852,11 @@ class CachedHFValidationLoader:
         # Create header (same format as DataShard)
         header = np.zeros(256, dtype=np.int32)
         header[0] = DataShard.MAGIC_NUMBER
-        header[1] = DataShard.VERSION
+        header[1] = (
+            DataShard.VERSION_UINT32
+            if self._tokens.dtype == np.uint32
+            else DataShard.VERSION
+        )
         header[2] = len(self._tokens)
 
         with open(self.cache_path, "wb") as f:
@@ -1115,13 +1126,14 @@ class SLMShardDataLoader:
 
 
 class TokenShardDataLoader:
-    """Distributed loader for pre-tokenized uint16 binary shards (``shard_XXXX_tokens.bin``).
+    """Distributed loader for pre-tokenized binary shards (``shard_XXXX_tokens.bin``).
 
     Expects ``shard_XXXX_tokens.bin`` files in ``data_dir`` containing raw ``uint16``
-    token IDs of shape ``(N, block_size)`` (default ``block_size=4096``, read from
-    ``manifest.json`` if present). Supports DDP disjoint partitioning, shard-boundary
-    crossing, single-shard memmap caching (flat cgroup RAM), and exact cursor
-    checkpointing via ``state_dict`` / ``load_state_dict``.
+    or ``uint32`` token IDs of shape ``(N, block_size)`` (default ``block_size=4096``
+    and ``token_dtype="uint16"``, read from ``manifest.json`` if present). Supports
+    DDP disjoint partitioning, shard-boundary crossing, single-shard memmap caching
+    (flat cgroup RAM), and exact cursor checkpointing via ``state_dict`` /
+    ``load_state_dict``.
     """
 
     def __init__(
@@ -1133,6 +1145,7 @@ class TokenShardDataLoader:
         num_processes: int,
         block_size: Optional[int] = None,
         device: Optional[str] = None,
+        token_dtype: Optional[str] = None,
     ):
         self.data_dir = data_dir
         self.batch_size = int(batch_size)
@@ -1141,15 +1154,27 @@ class TokenShardDataLoader:
         self.num_processes = int(num_processes)
         self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
 
+        manifest = {}
+        manifest_path = os.path.join(data_dir, "manifest.json")
+        if os.path.exists(manifest_path):
+            with open(manifest_path, "r") as f:
+                manifest = json.load(f)
+
         if block_size is None:
-            manifest_path = os.path.join(data_dir, "manifest.json")
-            if os.path.exists(manifest_path):
-                with open(manifest_path, "r") as f:
-                    manifest = json.load(f)
-                block_size = int(manifest.get("block_size", 4096))
-            else:
-                block_size = 4096
+            block_size = int(manifest.get("block_size", 4096))
         self.block_size = int(block_size)
+
+        if token_dtype is None:
+            token_dtype = str(manifest.get("token_dtype", "uint16"))
+        token_dtype = str(token_dtype).lower()
+        if token_dtype not in ("uint16", "uint32"):
+            raise ValueError(
+                f"Unsupported token_dtype {token_dtype!r} for TokenShardDataLoader; "
+                "expected 'uint16' or 'uint32'"
+            )
+        self.token_dtype_name = token_dtype
+        self.token_dtype = np.uint32 if token_dtype == "uint32" else np.uint16
+        self.itemsize = int(np.dtype(self.token_dtype).itemsize)
 
         if self.seq_length <= 0 or self.block_size % self.seq_length != 0:
             raise ValueError(
@@ -1167,7 +1192,7 @@ class TokenShardDataLoader:
 
         self.shard_blocks: List[int] = []
         self.shard_offsets: List[int] = []
-        row_bytes = self.block_size * 2  # uint16 = 2 bytes per token
+        row_bytes = self.block_size * self.itemsize
         offset = 0
         for tok_path in self.token_files:
             tok_size = os.path.getsize(tok_path)
@@ -1196,7 +1221,7 @@ class TokenShardDataLoader:
             n_blocks = self.shard_blocks[shard_idx]
             self._tok_mm = np.memmap(
                 self.token_files[shard_idx],
-                dtype=np.uint16,
+                dtype=self.token_dtype,
                 mode="r",
                 shape=(n_blocks, self.block_size),
             )

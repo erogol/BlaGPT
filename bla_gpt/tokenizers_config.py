@@ -15,6 +15,7 @@ class TokenizerConfig:
     backend: str = "tiktoken"  # "tiktoken" | "huggingface"
     name: str = "gpt2"  # tiktoken: "gpt2", "cl100k_base" | HF: model name/path
     trust_remote_code: bool = False  # For HF tokenizers that require it
+    eos_token_id: Optional[int] = None  # Optional explicit EOS/EOT token ID override
 
 
 class TokenizerWrapper:
@@ -62,7 +63,10 @@ class TokenizerWrapper:
         )
 
         self._vocab_size = len(self._tokenizer)
-        self._eos_token_id = self._tokenizer.eos_token_id
+        if self.config.eos_token_id is not None:
+            self._eos_token_id = int(self.config.eos_token_id)
+        else:
+            self._eos_token_id = self._tokenizer.eos_token_id
 
         # Fallback if eos_token_id is None
         if self._eos_token_id is None:

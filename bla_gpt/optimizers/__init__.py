@@ -16,14 +16,20 @@ def _lattice_adamw_groups(model: torch.nn.Module) -> list:
         return []
     decay, nodecay = [], []
     for name, p in model.lattice.named_parameters():
+        if not p.requires_grad:
+            continue
         if name.endswith(".bias") or name.endswith("a_log") or getattr(p, "_no_weight_decay", False):
             nodecay.append(p)
         else:
             decay.append(p)
-    return [
-        dict(params=decay, lr=cfg.lattice_lr, adamw_wd=cfg.lattice_wd, lattice=True),
-        dict(params=nodecay, lr=cfg.lattice_lr, adamw_wd=0.0, lattice=True),
-    ]
+    if not decay and not nodecay:
+        return []
+    groups = []
+    if decay:
+        groups.append(dict(params=decay, lr=cfg.lattice_lr, adamw_wd=cfg.lattice_wd, lattice=True))
+    if nodecay:
+        groups.append(dict(params=nodecay, lr=cfg.lattice_lr, adamw_wd=0.0, lattice=True))
+    return groups
 
 
 def _loom_adamw_groups(model: torch.nn.Module) -> list:
@@ -66,6 +72,34 @@ def freeze_engram_table(model: torch.nn.Module) -> List[str]:
             p.requires_grad = False
             frozen.append(name)
     return frozen
+
+
+def freeze_trunk(model: torch.nn.Module) -> tuple[List[str], List[str]]:
+    """Freeze transformer trunk (blocks, lattice, norms, routing) and keep only wte/lm_head + Engram trainable.
+
+    Used in Stage A of tokenizer-swap warm-up so newly initialized embeddings and
+    reset Engram hash tables align to the frozen pretrained trunk before full unfreezing.
+
+    Returns:
+        ``(trainable_names, frozen_names)``
+    """
+    head = getattr(getattr(model, "lm_head", None), "weight", None)
+    trainable: List[str] = []
+    frozen: List[str] = []
+    for name, p in model.named_parameters():
+        clean = name.removeprefix("_orig_mod.")
+        is_wte_or_head = (
+            clean in ("transformer.wte.weight", "lm_head.weight")
+            or (head is not None and p is head)
+        )
+        is_engram = clean.startswith("engram.") or ".engram." in clean
+        if is_wte_or_head or is_engram:
+            p.requires_grad = True
+            trainable.append(name)
+        else:
+            p.requires_grad = False
+            frozen.append(name)
+    return trainable, frozen
 
 
 def describe_update_paths(
@@ -252,12 +286,12 @@ def get_optimizer(
         aurora_params = [
             p
             for name, p in model.named_parameters()
-            if p.ndim >= 2 and "embed_tokens" not in name and "lm_head" not in name
+            if p.requires_grad and p.ndim >= 2 and "embed_tokens" not in name and "lm_head" not in name
         ]
         adamw_params = [
             p
             for name, p in model.named_parameters()
-            if p.ndim < 2 or "embed_tokens" in name or "lm_head" in name
+            if p.requires_grad and (p.ndim < 2 or "embed_tokens" in name or "lm_head" in name)
         ]
         sgd_m_params = []
         # The tied tensor is the lm_head weight object. With weight tying the
