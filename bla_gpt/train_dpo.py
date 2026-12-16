@@ -244,7 +244,7 @@ def precompute_ref_logps_distributed(
 ) -> None:
     """Precompute ref_chosen_logp and ref_rejected_logp across all ranks and write JSONL."""
     model, _, tokenizer, _ = load_blagpt_checkpoint(
-        args.init_checkpoint, model_name=args.model_name, device=device, dtype=torch.bfloat16
+        args.init_checkpoint, model_name=args.model_name, device=device, dtype=torch.float32
     )
     model.eval()
     pad_id = tokenizer.eos_token_id
@@ -494,7 +494,7 @@ def main() -> None:
     ref_model: Optional[torch.nn.Module] = None
     if args.use_live_ref_model:
         ref_model, _, _, _ = load_blagpt_checkpoint(
-            args.init_checkpoint, model_name=args.model_name, device=device, dtype=torch.bfloat16
+            args.init_checkpoint, model_name=args.model_name, device=device, dtype=torch.float32
         )
         for p in ref_model.parameters():
             p.requires_grad = False
