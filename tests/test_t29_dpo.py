@@ -165,7 +165,7 @@ def test_collate_and_lr_schedule():
     ]
     batch = collate_dpo_batch(ex, max_seq_len=16, pad_token_id=0, pad_to_multiple=4)
     assert batch["chosen_input_ids"].shape == (2, 8)
-    assert batch["rejected_input_ids"].shape == (2, 4)
+    assert batch["rejected_input_ids"].shape == (2, 8)
     assert batch["ref_chosen_logps"].tolist() == pytest.approx([-1.5, -2.5])
 
     assert math.isclose(get_lr(0, 100, 10, 1e-6, "cosine"), 1e-7, rel_tol=1e-6)

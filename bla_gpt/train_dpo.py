@@ -93,23 +93,24 @@ def collate_dpo_batch(
         r_lbls.append(rl)
 
     def _pad_group(
-        inps: List[List[int]], lbls: List[List[int]]
+        inps: List[List[int]], lbls: List[List[int]], target_len: int
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        max_len = max(len(x) for x in inps)
-        if pad_to_multiple > 1:
-            max_len = ((max_len + pad_to_multiple - 1) // pad_to_multiple) * pad_to_multiple
-        max_len = min(max_len, max_seq_len)
         bsz = len(inps)
-        x = torch.full((bsz, max_len), pad_token_id, dtype=torch.long)
-        y = torch.full((bsz, max_len), ignore_index, dtype=torch.long)
+        x = torch.full((bsz, target_len), pad_token_id, dtype=torch.long)
+        y = torch.full((bsz, target_len), ignore_index, dtype=torch.long)
         for i, (inp, lbl) in enumerate(zip(inps, lbls)):
-            n = min(len(inp), max_len)
+            n = min(len(inp), target_len)
             x[i, :n] = torch.tensor(inp[:n], dtype=torch.long)
             y[i, :n] = torch.tensor(lbl[:n], dtype=torch.long)
         return x, y
 
-    chosen_x, chosen_y = _pad_group(c_inps, c_lbls)
-    rejected_x, rejected_y = _pad_group(r_inps, r_lbls)
+    max_len = max(max(len(x) for x in c_inps), max(len(x) for x in r_inps))
+    if pad_to_multiple > 1:
+        max_len = ((max_len + pad_to_multiple - 1) // pad_to_multiple) * pad_to_multiple
+    max_len = min(max_len, max_seq_len)
+
+    chosen_x, chosen_y = _pad_group(c_inps, c_lbls, max_len)
+    rejected_x, rejected_y = _pad_group(r_inps, r_lbls, max_len)
 
     batch: Dict[str, torch.Tensor] = {
         "chosen_input_ids": chosen_x,
@@ -618,8 +619,12 @@ def main() -> None:
                 else torch.enable_grad()
             )
             with sync_ctx:
-                p_c, c_cnt = forward_sequence_logps(model, cx, cy, torch.bfloat16)
-                p_r, _ = forward_sequence_logps(model, rx, ry, torch.bfloat16)
+                cat_x = torch.cat([cx, rx], dim=0)
+                cat_y = torch.cat([cy, ry], dim=0)
+                cat_lp, cat_cnt = forward_sequence_logps(model, cat_x, cat_y, torch.bfloat16)
+                bsz_m = cx.size(0)
+                p_c, p_r = cat_lp[:bsz_m], cat_lp[bsz_m:]
+                c_cnt = cat_cnt[:bsz_m]
 
                 if "ref_chosen_logps" in batch and ref_model is None:
                     r_c = batch["ref_chosen_logps"].to(device, non_blocking=True)
@@ -627,8 +632,8 @@ def main() -> None:
                 else:
                     assert ref_model is not None
                     with torch.no_grad():
-                        r_c, _ = forward_sequence_logps(ref_model, cx, cy, torch.bfloat16)
-                        r_r, _ = forward_sequence_logps(ref_model, rx, ry, torch.bfloat16)
+                        ref_lp, _ = forward_sequence_logps(ref_model, cat_x, cat_y, torch.bfloat16)
+                        r_c, r_r = ref_lp[:bsz_m], ref_lp[bsz_m:]
 
                 out = compute_dpo_loss(
                     p_c,
