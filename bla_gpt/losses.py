@@ -395,3 +395,116 @@ def compute_topk_kl_loss(
 
     valid = targets.reshape(-1).ne(-1).to(kl_per_tok.dtype)
     return (kl_per_tok * valid).sum() / valid.sum().clamp(min=1.0)
+
+
+def compute_sequence_logps(
+    logits: torch.Tensor,
+    labels: torch.Tensor,
+    ignore_index: int = -100,
+    average_log_prob: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute per-sequence completion log-probabilities in fp32.
+
+    Args:
+        logits: Model logits [B, T, V] aligned with ``labels`` (position t predicts labels[:, t]).
+        labels: Target token IDs [B, T]; prompt and padding positions hold ``ignore_index``.
+        ignore_index: Mask sentinel for prompt and padding positions (default -100).
+        average_log_prob: If True, return mean log-prob per valid token; else sum.
+
+    Returns:
+        (seq_logps, valid_counts): Both fp32 tensors of shape [B].
+    """
+    if logits.ndim != 3:
+        raise ValueError(f"Expected 3D logits [B, T, V], got {tuple(logits.shape)}")
+    if labels.shape != logits.shape[:2]:
+        raise ValueError(
+            f"Shape mismatch: logits {tuple(logits.shape[:2])} vs labels {tuple(labels.shape)}"
+        )
+
+    B, T, V = logits.shape
+    mask = labels.ne(ignore_index)
+    safe_labels = torch.where(mask, labels, torch.zeros_like(labels))
+
+    per_tok_nll = F.cross_entropy(
+        logits.float().reshape(B * T, V),
+        safe_labels.reshape(B * T),
+        reduction="none",
+    ).reshape(B, T)
+    per_tok_logp = -per_tok_nll * mask.to(per_tok_nll.dtype)
+
+    valid_counts = mask.sum(dim=-1).to(torch.float32)
+    seq_logps = per_tok_logp.sum(dim=-1)
+    if average_log_prob:
+        seq_logps = seq_logps / valid_counts.clamp(min=1.0)
+    return seq_logps, valid_counts
+
+
+def compute_dpo_loss(
+    policy_chosen_logps: torch.Tensor,
+    policy_rejected_logps: torch.Tensor,
+    ref_chosen_logps: torch.Tensor,
+    ref_rejected_logps: torch.Tensor,
+    beta: float = 0.1,
+    nll_weight: float = 0.0,
+    chosen_token_counts: torch.Tensor | None = None,
+    label_smoothing: float = 0.0,
+) -> dict[str, torch.Tensor]:
+    """Compute fp32 Direct Preference Optimization (DPO) loss with optional NLL/RPO regularization.
+
+    Args:
+        policy_chosen_logps: [B] policy log-probs on chosen completions.
+        policy_rejected_logps: [B] policy log-probs on rejected completions.
+        ref_chosen_logps: [B] reference policy log-probs on chosen completions.
+        ref_rejected_logps: [B] reference policy log-probs on rejected completions.
+        beta: DPO inverse temperature (default 0.1).
+        nll_weight: Optional weight on chosen-response token-averaged NLL (RPO regularization).
+        chosen_token_counts: [B] valid completion token counts for chosen responses (used for NLL).
+        label_smoothing: Optional cDPO label smoothing in [0, 0.5).
+
+    Returns:
+        Dict with keys: loss, dpo_loss, nll_loss, chosen_rewards, rejected_rewards,
+        reward_margin, reward_accuracy, kl_chosen, kl_rejected.
+    """
+    p_c = policy_chosen_logps.float()
+    p_r = policy_rejected_logps.float()
+    r_c = ref_chosen_logps.float().detach()
+    r_r = ref_rejected_logps.float().detach()
+
+    pi_logratios = p_c - p_r
+    ref_logratios = r_c - r_r
+    logits = pi_logratios - ref_logratios
+
+    scaled = float(beta) * logits
+    ls = float(label_smoothing)
+    if ls > 0.0:
+        dpo_per_ex = -F.logsigmoid(scaled) * (1.0 - ls) - F.logsigmoid(-scaled) * ls
+    else:
+        dpo_per_ex = -F.logsigmoid(scaled)
+    dpo_loss = dpo_per_ex.mean()
+
+    if chosen_token_counts is not None:
+        denom = chosen_token_counts.float().clamp(min=1.0)
+        nll_loss = (-p_c / denom).mean()
+    else:
+        nll_loss = (-p_c).mean()
+
+    total_loss = dpo_loss + float(nll_weight) * nll_loss if float(nll_weight) > 0.0 else dpo_loss
+
+    chosen_rewards = (float(beta) * (p_c - r_c)).detach()
+    rejected_rewards = (float(beta) * (p_r - r_r)).detach()
+    reward_margin = (chosen_rewards - rejected_rewards).mean()
+    reward_accuracy = (chosen_rewards > rejected_rewards).float().mean()
+    kl_chosen = (p_c - r_c).detach().mean()
+    kl_rejected = (p_r - r_r).detach().mean()
+
+    return {
+        "loss": total_loss,
+        "dpo_loss": dpo_loss,
+        "nll_loss": nll_loss,
+        "chosen_rewards": chosen_rewards,
+        "rejected_rewards": rejected_rewards,
+        "reward_margin": reward_margin,
+        "reward_accuracy": reward_accuracy,
+        "kl_chosen": kl_chosen,
+        "kl_rejected": kl_rejected,
+    }
