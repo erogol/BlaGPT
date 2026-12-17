@@ -257,6 +257,21 @@ class TestRecencyWeightedCheckpointAveraging:
         assert torch.allclose(loaded["model"]["weight"], torch.tensor([8.0, 17.0]))
         assert torch.equal(loaded["model"]["engram.multipliers"], torch.tensor([5, 6], dtype=torch.int64))
 
+    def test_average_checkpoints_tied_float32_weights_not_double_counted(self, tmp_path):
+        """Regression test: tied float32 weights (wte/lm_head) must not alias one accumulator."""
+        p1, p2, p3 = tmp_path / "t1.pt", tmp_path / "t2.pt", tmp_path / "t3.pt"
+        out = tmp_path / "avg_tied.pt"
+        for p, val in [(p1, 1.0), (p2, 2.0), (p3, 10.0)]:
+            w = torch.tensor([val, val * 2.0], dtype=torch.float32)
+            torch.save({"step": 1, "model": {"transformer.wte.weight": w, "lm_head.weight": w}}, p)
+
+        saved = average_checkpoints([str(p1), str(p2), str(p3)], str(out), weights=[0.10, 0.20, 0.70])
+        loaded = torch.load(saved, map_location="cpu", weights_only=False)["model"]
+        # 0.1*1 + 0.2*2 + 0.7*10 = 7.5; 0.1*2 + 0.2*4 + 0.7*20 = 15.0
+        expected = torch.tensor([7.5, 15.0], dtype=torch.float32)
+        assert torch.allclose(loaded["transformer.wte.weight"], expected, atol=1e-6)
+        assert torch.allclose(loaded["lm_head.weight"], expected, atol=1e-6)
+
 
 class TestLateCooldownDenseCheckpointSaving:
     def test_defaults_disabled_do_not_change_existing_behavior(self):

@@ -131,7 +131,10 @@ def average_checkpoints(
             expected_keys = keys
             for k, t in sd.items():
                 if torch.is_floating_point(t):
-                    accumulators[k] = t.float().mul_(w) if w != 0.0 else torch.zeros_like(t, dtype=torch.float32)
+                    acc = torch.zeros_like(t, dtype=torch.float32)
+                    if w != 0.0:
+                        acc.add_(t.float(), alpha=w)
+                    accumulators[k] = acc
                     ref_dtypes[k] = t.dtype
                 else:
                     non_float_buffers[k] = t.clone()
