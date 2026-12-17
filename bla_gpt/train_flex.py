@@ -253,6 +253,30 @@ def select_checkpoints_to_delete(
     return to_delete
 
 
+def should_save_checkpoint(
+    step: int,
+    stop_now: bool,
+    save_every: int,
+    num_iterations: int,
+    save_late_every: int = 0,
+    save_late_frac: float = 0.0,
+) -> bool:
+    """Return True if a checkpoint should be saved on ``step``.
+
+    Supports dense late-cooldown checkpoint saving when both ``save_late_every > 0``
+    and ``save_late_frac > 0.0`` are set (disabled by default).
+    """
+    if stop_now:
+        return True
+    if save_every > 0 and step % save_every == 0:
+        return True
+    if save_late_every > 0 and save_late_frac > 0.0 and num_iterations > 0:
+        late_start = max(0, int(num_iterations * (1.0 - float(save_late_frac))))
+        if step > 0 and step >= late_start and step % save_late_every == 0:
+            return True
+    return False
+
+
 @torch.no_grad()
 def compute_total_grad_norm(parameters) -> Optional[torch.Tensor]:
     """Compute total L2 gradient norm across parameters using fused foreach kernels.
@@ -611,6 +635,14 @@ class Hyperparameters(Coqpit):
     save_every: int = field(
         default=5000,
         metadata={"help": "Save checkpoint every N iterations"}
+    )
+    save_late_every: int = field(
+        default=0,
+        metadata={"help": "Save checkpoint every N iterations during the final save_late_frac of training (0 disables)"}
+    )
+    save_late_frac: float = field(
+        default=0.0,
+        metadata={"help": "Fraction of num_iterations at the end of training for dense save_late_every saves (0.0 disables, e.g. 0.10)"}
     )
     keep_last_n_checkpoints: int = field(
         default=1,
@@ -2028,8 +2060,13 @@ class Trainer:
                 t0 = time.time()
 
             # Checkpoint saving
-            should_save = stop_now or (
-                self.args.save_every > 0 and step % self.args.save_every == 0
+            should_save = should_save_checkpoint(
+                step=step,
+                stop_now=stop_now,
+                save_every=self.args.save_every,
+                num_iterations=self.args.num_iterations,
+                save_late_every=getattr(self.args, "save_late_every", 0),
+                save_late_frac=getattr(self.args, "save_late_frac", 0.0),
             )
             if should_save:
                 gathered_dl_state = None
