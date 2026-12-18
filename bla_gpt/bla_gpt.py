@@ -235,6 +235,7 @@ class GPTConfig(Coqpit):
     slm_keep_ratio: float = 1.0  # Rho-1 SLM: fraction of highest excess-loss tokens kept during training (1.0 = disabled)
     kd_alpha: float = 0.0  # Online logit KD weight in (1 - alpha) * CE + alpha * T^2 * KL (0.0 = disabled)
     kd_temperature: float = 1.0  # Softmax temperature for online logit KD
+    fp32_lm_head: bool = False  # Run lm_head projection in FP32 with autocast disabled (POSTTRAINING 2.7)
 
     # optimizer - overriding Hyperparameters
     optimizer_name: str = (
@@ -1502,7 +1503,7 @@ class GPT(nn.Module):
             if hasattr(self, "lm_head"):
                 if self.config.use_per_token_output_bias:
                     x = x + self.output_bias_emb(idx)
-                logits = self.lm_head(x)
+                logits = self._apply_lm_head(x)
                 logits = logits.float()
                 if self.soft_cap > 0.0:
                     logits = soft_cap(logits, self.soft_cap)
@@ -1640,7 +1641,7 @@ class GPT(nn.Module):
 
         else:
             # inference-time mini-optimization: only forward the lm_head on the very last position
-            logits = self.lm_head(
+            logits = self._apply_lm_head(
                 x[:, [-1], :]
             )  # note: using list [-1] to preserve the time dim
             loss = None
@@ -1648,6 +1649,16 @@ class GPT(nn.Module):
         if use_cache:
             return logits, loss, kv_cache
         return logits, loss
+
+    def _apply_lm_head(self, x: torch.Tensor) -> torch.Tensor:
+        """Project final hidden states to vocab logits, optionally in FP32 with autocast disabled."""
+        if getattr(self.config, "fp32_lm_head", False):
+            dev_type = x.device.type
+            with torch.amp.autocast(device_type=dev_type, enabled=False):
+                w = self.lm_head.weight.float()
+                b = self.lm_head.bias.float() if self.lm_head.bias is not None else None
+                return F.linear(x.float(), w, b)
+        return self.lm_head(x)
 
     def crop_block_size(self, block_size):
         # model surgery to decrease the block size if necessary

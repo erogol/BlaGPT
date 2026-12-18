@@ -173,7 +173,8 @@ def forward_sequence_logps(
     autocast_dtype: Optional[torch.dtype],
     ignore_index: int = -100,
     average_log_prob: bool = False,
-) -> Tuple[torch.Tensor, torch.Tensor]:
+    return_logit_norm: bool = False,
+) -> Tuple[torch.Tensor, ...]:
     """Run BlaGPT forward and compute fp32 completion log-probabilities.
 
     Passes ``targets=input_ids`` so BlaGPT returns full-sequence ``[B, T, V]`` logits
@@ -185,9 +186,13 @@ def forward_sequence_logps(
     else:
         out = model(input_ids, targets=input_ids)
     logits = out[0] if isinstance(out, tuple) else out
-    return compute_sequence_logps(
+    seq_logps, valid_counts = compute_sequence_logps(
         logits, labels, ignore_index=ignore_index, average_log_prob=average_log_prob
     )
+    if return_logit_norm:
+        logit_norm = logits.detach().float().pow(2).mean().sqrt()
+        return seq_logps, valid_counts, logit_norm
+    return seq_logps, valid_counts
 
 
 def get_lr(step: int, total_steps: int, warmup_steps: int, max_lr: float, schedule: str) -> float:
@@ -246,6 +251,8 @@ def precompute_ref_logps_distributed(
     model, _, tokenizer, _ = load_blagpt_checkpoint(
         args.init_checkpoint, model_name=args.model_name, device=device, dtype=torch.float32
     )
+    if args.fp32_lm_head:
+        model.config.fp32_lm_head = True
     model.eval()
     pad_id = tokenizer.eos_token_id
 
@@ -419,6 +426,12 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--device_batch_size", type=int, default=2)
     p.add_argument("--max_seq_len", type=int, default=2048)
     p.add_argument("--freeze_engram_table", action="store_true")
+    p.add_argument(
+        "--fp32_lm_head",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Run lm_head in FP32 with autocast disabled (default True, A/B verified in T42)",
+    )
     p.add_argument("--eval_every", type=int, default=25)
     p.add_argument("--log_every", type=int, default=1)
     p.add_argument("--save_steps", default="", help="Comma-separated steps to save checkpoints")
@@ -465,6 +478,8 @@ def main() -> None:
     for k, v in saved_cfg.items():
         if hasattr(model_config, k):
             setattr(model_config, k, v)
+    if args.fp32_lm_head:
+        model_config.fp32_lm_head = True
 
     raw_model = model_cls(model_config)
     raw_model.load_state_dict(strip_orig_mod_prefix(ckpt["model"]), strict=True)
@@ -496,6 +511,8 @@ def main() -> None:
         ref_model, _, _, _ = load_blagpt_checkpoint(
             args.init_checkpoint, model_name=args.model_name, device=device, dtype=torch.float32
         )
+        if args.fp32_lm_head:
+            ref_model.config.fp32_lm_head = True
         for p in ref_model.parameters():
             p.requires_grad = False
         ref_model.eval()
@@ -548,6 +565,7 @@ def main() -> None:
         "dpo_nll_weight": args.nll_weight,
         "dpo_lr": args.learning_rate,
         "freeze_engram_table": args.freeze_engram_table,
+        "fp32_lm_head": bool(args.fp32_lm_head),
     }
 
     if rank == 0:
@@ -599,6 +617,7 @@ def main() -> None:
         acc_acc = 0.0
         acc_kl_c = 0.0
         acc_kl_r = 0.0
+        acc_logit_norm = 0.0
 
         for micro in range(grad_accum):
             m_start = step_base + (micro * world_size + rank) * args.device_batch_size
@@ -621,7 +640,9 @@ def main() -> None:
             with sync_ctx:
                 cat_x = torch.cat([cx, rx], dim=0)
                 cat_y = torch.cat([cy, ry], dim=0)
-                cat_lp, cat_cnt = forward_sequence_logps(model, cat_x, cat_y, torch.bfloat16)
+                cat_lp, cat_cnt, cat_logit_norm = forward_sequence_logps(
+                    model, cat_x, cat_y, torch.bfloat16, return_logit_norm=True
+                )
                 bsz_m = cx.size(0)
                 p_c, p_r = cat_lp[:bsz_m], cat_lp[bsz_m:]
                 c_cnt = cat_cnt[:bsz_m]
@@ -654,6 +675,7 @@ def main() -> None:
             acc_acc += float(out["reward_accuracy"].item()) / float(grad_accum)
             acc_kl_c += float(out["kl_chosen"].item()) / float(grad_accum)
             acc_kl_r += float(out["kl_rejected"].item()) / float(grad_accum)
+            acc_logit_norm += float(cat_logit_norm.item()) / float(grad_accum)
 
         grad_norm = float(
             torch.nn.utils.clip_grad_norm_(
@@ -664,7 +686,7 @@ def main() -> None:
         optimizer.step()
 
         stat_t = torch.tensor(
-            [acc_loss, acc_dpo, acc_nll, acc_margin, acc_acc, acc_kl_c, acc_kl_r],
+            [acc_loss, acc_dpo, acc_nll, acc_margin, acc_acc, acc_kl_c, acc_kl_r, acc_logit_norm],
             dtype=torch.float64,
             device=device,
         )
@@ -687,6 +709,7 @@ def main() -> None:
                 "reward_accuracy": round(float(stat_t[4].item()), 4),
                 "kl_chosen": round(float(stat_t[5].item()), 6),
                 "kl_rejected": round(float(stat_t[6].item()), 6),
+                "logit_norm": round(float(stat_t[7].item()), 4),
                 "grad_norm": round(grad_norm, 6),
                 "lr": lr_now,
                 "step_time_s": round(step_time, 3),
@@ -699,7 +722,8 @@ def main() -> None:
                 f"dpo={rec['dpo_loss']:.4f} nll={rec['nll_loss']:.4f} "
                 f"margin={rec['reward_margin']:+.4f} acc={rec['reward_accuracy']:.3f} "
                 f"kl_c={rec['kl_chosen']:+.3f} kl_r={rec['kl_rejected']:+.3f} "
-                f"gnorm={rec['grad_norm']:.3f} lr={lr_now:.2e} {step_time:.2f}s",
+                f"lnorm={rec['logit_norm']:.2f} gnorm={rec['grad_norm']:.3f} "
+                f"lr={lr_now:.2e} {step_time:.2f}s",
                 flush=True,
             )
             with open(metrics_path, "a", encoding="utf-8") as mf:
