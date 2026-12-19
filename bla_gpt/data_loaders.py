@@ -795,10 +795,10 @@ class MixedHFStreamingDataLoader:
         self._producer_ntok_total: int = 0
         self._prefetch_queue: Optional[queue.Queue] = None
         self._prefetch_thread: Optional[threading.Thread] = None
-        self._stop_event = threading.Event()
+        self._stop_event: Optional[threading.Event] = None
+        self._worker_lock = threading.Lock()
 
         self._last_cursor: Dict[str, Any] = self._capture_cursor_snapshot(ntok_total=0)
-        self._start_prefetch()
 
     def _capture_cursor_snapshot(self, ntok_total: int) -> Dict[str, Any]:
         return {
@@ -816,48 +816,59 @@ class MixedHFStreamingDataLoader:
         }
 
     def _stop_prefetch(self) -> None:
-        self._stop_event.set()
-        if self._prefetch_queue is not None:
+        if self._stop_event is not None:
+            self._stop_event.set()
+        q = self._prefetch_queue
+        if q is not None:
             while True:
                 try:
-                    self._prefetch_queue.get_nowait()
+                    q.get_nowait()
                 except queue.Empty:
                     break
-        if self._prefetch_thread is not None and self._prefetch_thread.is_alive():
-            self._prefetch_thread.join(timeout=5.0)
+        t = self._prefetch_thread
+        if t is not None and t.is_alive():
+            t.join(timeout=30.0)
+        # Ensure no previous worker is inside _produce_batch() before mutating iterators
+        with self._worker_lock:
+            pass
         self._prefetch_thread = None
         self._prefetch_queue = None
-        self._stop_event.clear()
+        self._stop_event = None
 
     def _start_prefetch(self) -> None:
         if self.prefetch_batches <= 0:
             self._prefetch_queue = None
             self._prefetch_thread = None
+            self._stop_event = None
             return
-        self._stop_event.clear()
-        self._prefetch_queue = queue.Queue(maxsize=self.prefetch_batches)
+        stop_event = threading.Event()
+        q: queue.Queue = queue.Queue(maxsize=self.prefetch_batches)
+        self._stop_event = stop_event
+        self._prefetch_queue = q
         self._prefetch_thread = threading.Thread(
             target=self._prefetch_worker,
+            args=(stop_event, q),
             name=f"hf-mixed-prefetch-r{self.process_rank}",
             daemon=True,
         )
         self._prefetch_thread.start()
 
-    def _prefetch_worker(self) -> None:
-        q = self._prefetch_queue
-        assert q is not None
-        while not self._stop_event.is_set():
-            try:
-                item = self._produce_batch()
-            except Exception as exc:
-                while not self._stop_event.is_set():
-                    try:
-                        q.put((_PREFETCH_ERROR, exc), timeout=0.05)
-                        return
-                    except queue.Full:
-                        continue
-                return
-            while not self._stop_event.is_set():
+    def _prefetch_worker(self, stop_event: threading.Event, q: queue.Queue) -> None:
+        while not stop_event.is_set():
+            with self._worker_lock:
+                if stop_event.is_set():
+                    return
+                try:
+                    item = self._produce_batch()
+                except Exception as exc:
+                    while not stop_event.is_set():
+                        try:
+                            q.put((_PREFETCH_ERROR, exc), timeout=0.05)
+                            return
+                        except queue.Full:
+                            continue
+                    return
+            while not stop_event.is_set():
                 try:
                     q.put(item, timeout=0.05)
                     break
@@ -875,21 +886,21 @@ class MixedHFStreamingDataLoader:
 
     def reset(self) -> None:
         self._stop_prefetch()
-        self._token_buffer = []
-        self.ntok_total = 0
-        self._producer_ntok_total = 0
-        self._rng = random.Random(self.seed + self.process_rank * 9973)
-        for name, src in zip(self._source_names, self._sources):
-            src.reset()
-            self._stats[name] = {
-                "unique_tokens": 0,
-                "repeated_tokens": 0,
-                "total_tokens": 0,
-                "docs": 0,
-                "epochs": 0,
-            }
-        self._last_cursor = self._capture_cursor_snapshot(ntok_total=0)
-        self._start_prefetch()
+        with self._worker_lock:
+            self._token_buffer = []
+            self.ntok_total = 0
+            self._producer_ntok_total = 0
+            self._rng = random.Random(self.seed + self.process_rank * 9973)
+            for name, src in zip(self._source_names, self._sources):
+                src.reset()
+                self._stats[name] = {
+                    "unique_tokens": 0,
+                    "repeated_tokens": 0,
+                    "total_tokens": 0,
+                    "docs": 0,
+                    "epochs": 0,
+                }
+            self._last_cursor = self._capture_cursor_snapshot(ntok_total=0)
 
     def set_batch_seq(self, batch_size: int, seq_length: int) -> None:
         new_bs = int(batch_size)
@@ -908,23 +919,23 @@ class MixedHFStreamingDataLoader:
 
     def load_state_dict(self, state: Dict[str, Any]) -> None:
         self._stop_prefetch()
-        self._rng.setstate(state["rng_state"])
-        self._token_buffer = list(state.get("token_buffer", []))
-        ntok_total = int(state.get("ntok_total", 0))
-        self.ntok_total = ntok_total
-        self._producer_ntok_total = ntok_total
-        src_states = state.get("sources", [])
-        if len(src_states) != len(self._sources):
-            raise ValueError(
-                f"MixedHFStreamingDataLoader source count mismatch: {len(src_states)} vs {len(self._sources)}"
-            )
-        for src, ss in zip(self._sources, src_states):
-            src.load_state_dict(ss)
-        saved_stats = state.get("stats")
-        if saved_stats:
-            self._stats = copy.deepcopy(saved_stats)
-        self._last_cursor = self._capture_cursor_snapshot(ntok_total=ntok_total)
-        self._start_prefetch()
+        with self._worker_lock:
+            self._rng.setstate(state["rng_state"])
+            self._token_buffer = list(state.get("token_buffer", []))
+            ntok_total = int(state.get("ntok_total", 0))
+            self.ntok_total = ntok_total
+            self._producer_ntok_total = ntok_total
+            src_states = state.get("sources", [])
+            if len(src_states) != len(self._sources):
+                raise ValueError(
+                    f"MixedHFStreamingDataLoader source count mismatch: {len(src_states)} vs {len(self._sources)}"
+                )
+            for src, ss in zip(self._sources, src_states):
+                src.load_state_dict(ss)
+            saved_stats = state.get("stats")
+            if saved_stats:
+                self._stats = copy.deepcopy(saved_stats)
+            self._last_cursor = self._capture_cursor_snapshot(ntok_total=ntok_total)
 
     def _pick_source_idx(self) -> int:
         r = self._rng.random()
@@ -970,13 +981,16 @@ class MixedHFStreamingDataLoader:
         return x, y, cursor
 
     def next_batch(self) -> Tuple[torch.Tensor, torch.Tensor]:
+        if self.prefetch_batches > 0 and self._prefetch_queue is None:
+            self._start_prefetch()
         if self._prefetch_queue is not None:
             item = self._prefetch_queue.get()
             if len(item) == 2 and item[0] is _PREFETCH_ERROR:
                 raise item[1]
             x, y, cursor = item
         else:
-            x, y, cursor = self._produce_batch()
+            with self._worker_lock:
+                x, y, cursor = self._produce_batch()
         self._last_cursor = cursor
         self.ntok_total = cursor["ntok_total"]
         if self.device == "cuda":

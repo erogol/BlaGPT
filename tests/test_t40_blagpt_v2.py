@@ -283,3 +283,49 @@ def test_mixed_hf_streaming_loader_determinism_and_stats(monkeypatch):
     loader2.close()
     assert torch.equal(x2_ref, x2_res) and torch.equal(y2_ref, y2_res)
     assert torch.equal(x3_ref, x3_res) and torch.equal(y3_ref, y3_res)
+
+
+def test_mixed_hf_streaming_loader_lazy_prefetch_and_safe_resume(monkeypatch):
+    """Regression test: __init__ must not start prefetch before load_state_dict,
+    and load_state_dict while a slow generator is active must never raise
+    'generator already executing'."""
+    import time
+    from data_loaders import HFStreamingDataLoader, MixedHFStreamingDataLoader
+
+    class _FakeTokenizer:
+        eos_token_id = 0
+        def encode(self, text):
+            return [1 + (ord(c) % 200) for c in text]
+
+    class _SlowGenDataset:
+        def __init__(self, docs):
+            self._docs = list(docs)
+        def set_epoch(self, ep):
+            pass
+        def skip(self, n):
+            return _SlowGenDataset(self._docs[n:])
+        def __iter__(self):
+            for d in self._docs:
+                time.sleep(0.05)
+                yield d
+
+    docs = [{"text": f"doc {i} " * 8} for i in range(40)]
+    monkeypatch.setattr(HFStreamingDataLoader, "_build_dataset", lambda self: _SlowGenDataset(docs))
+
+    specs = [{"name": "src_a", "dataset_name": "ds_a", "weight": 1.0, "skip_samples": 0}]
+    tok = _FakeTokenizer()
+    loader = MixedHFStreamingDataLoader(
+        specs, tok, batch_size=2, seq_length=16, process_rank=0, num_processes=1,
+        seed=1337, prefetch_batches=2, device="cpu",
+    )
+    # Before first next_batch(), prefetch thread must not be running yet (safe for --resume)
+    assert loader._prefetch_thread is None
+    x1, y1 = loader.next_batch()
+    state = loader.state_dict()
+    x2_ref, y2_ref = loader.next_batch()
+    # Now prefetch thread is actively iterating the slow generator; load_state_dict must serialize cleanly
+    loader.load_state_dict(state)
+    x2_res, y2_res = loader.next_batch()
+    loader.close()
+    assert torch.equal(x2_ref, x2_res) and torch.equal(y2_ref, y2_res)
+
