@@ -84,9 +84,10 @@ def test_blagpt_v2_registered_config():
 
 
 def test_headwise_qk_aurora_tagging_and_update():
+    device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
     torch.manual_seed(1337)
     for scale_lr in (False, True):
-        m = GPT(_tiny_v2_config(depth_mup_scale_lr=scale_lr))
+        m = GPT(_tiny_v2_config(depth_mup_scale_lr=scale_lr)).to(device)
         opt = get_optimizer(
             "Aurora",
             dict(
@@ -110,8 +111,8 @@ def test_headwise_qk_aurora_tagging_and_update():
         )
         assert n_q == 4 and n_kv == 4
 
-        x = torch.randint(0, 256, (2, 16))
-        y = torch.randint(0, 256, (2, 16))
+        x = torch.randint(0, 256, (2, 16), device=device)
+        y = torch.randint(0, 256, (2, 16), device=device)
         _, loss = m(x, y)
         loss = loss["total"] if isinstance(loss, dict) else loss
         loss.backward()
@@ -120,9 +121,9 @@ def test_headwise_qk_aurora_tagging_and_update():
             assert torch.isfinite(p).all(), f"Non-finite param {name}"
 
     # Verify headwise Q update differs from full-matrix Aurora while matching RMS
-    G_ref = torch.randn(128, 128)
-    W0 = torch.zeros(128, 128)
-    W1 = torch.zeros(128, 128)
+    G_ref = torch.randn(128, 128, device=device)
+    W0 = torch.zeros(128, 128, device=device)
+    W1 = torch.zeros(128, 128, device=device)
     aurora(W0, G_ref.clone(), torch.zeros_like(W0), eta=0.01, weight_decay=0.0)
     aurora(
         W1,
@@ -141,9 +142,10 @@ def test_headwise_qk_aurora_tagging_and_update():
 
 
 def test_sinkhorn_emb_tied_weights_and_state_resume():
+    device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
     torch.manual_seed(1337)
-    W = torch.zeros(64, 32)
-    G = torch.randn(64, 32)
+    W = torch.zeros(64, 32, device=device)
+    G = torch.randn(64, 32, device=device)
     G[:4] = 0.0
     M = torch.zeros_like(W)
     sinkhorn_momentum_update(W, G, M, eta=0.01, gamma=0.18, beta=0.95, K=11, tau=1e-3, eps=1e-20)
@@ -151,7 +153,7 @@ def test_sinkhorn_emb_tied_weights_and_state_resume():
     row_rms = (-W[4:] / (0.01 * 0.18)).pow(2).mean(dim=1).sqrt()
     assert (row_rms - 1.0).abs().max().item() < 1e-3
 
-    m = GPT(_tiny_v2_config())
+    m = GPT(_tiny_v2_config()).to(device)
     assert m.transformer.wte.weight is m.lm_head.weight
     opt = get_optimizer(
         "Aurora",
@@ -168,8 +170,8 @@ def test_sinkhorn_emb_tied_weights_and_state_resume():
         lr=0.01,
         model=m,
     )
-    x = torch.randint(0, 256, (2, 16))
-    y = torch.randint(0, 256, (2, 16))
+    x = torch.randint(0, 256, (2, 16), device=device)
+    y = torch.randint(0, 256, (2, 16), device=device)
     _, loss = m(x, y)
     loss = loss["total"] if isinstance(loss, dict) else loss
     loss.backward()
@@ -182,7 +184,7 @@ def test_sinkhorn_emb_tied_weights_and_state_resume():
 
     # Checkpoint / resume round-trip preserves Sinkhorn + headwise state
     sd = opt.state_dict()
-    m2 = GPT(_tiny_v2_config())
+    m2 = GPT(_tiny_v2_config()).to(device)
     m2.load_state_dict(m.state_dict())
     opt2 = get_optimizer(
         "Aurora",
