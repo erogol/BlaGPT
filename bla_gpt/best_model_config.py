@@ -254,3 +254,83 @@ class Best1BConfig(BestConfig):
     keep_last_n_checkpoints: int = 3
     save_milestone_every: int = 10000
     grad_clip: float = 1.0
+
+
+@dataclass
+class BlaGPTV2Config(Best1BConfig):
+    """Locked BlaGPT v2 configuration (T39/T43/T44 winner, Qwen3 151,936 vocab, 1.41B active)."""
+
+    block_size: int = 4096
+    vocab_size: int = 151936  # Qwen/Qwen3-1.7B tokenizer
+    n_layer: int = 18
+    n_head: int = 16
+    n_kv_head: int = 4  # 4:1 GQA
+    n_embd: int = 2048
+    bias: bool = False
+    attention: str = "regular"
+    activation: str = "primer"
+    mlp_expand: int = 6  # d_ff = 12288
+    norm_layer: str = "rmsnorm"
+    rmsnorm_before_qk: bool = True
+    pos_encoding: str = "rotary"
+    rope_theta: float = 1_000_000
+    tie_embed_weights: bool = True
+    zero_init_proj_layers: bool = True
+    fp32_lm_head: bool = False
+
+    # Kept v2 core features
+    use_value_residual: bool = True
+    use_unet_skips: bool = True
+    unet_skip_init: float = 0.25
+    use_depth_mup: bool = True
+    depth_mup_alpha: float = 1.0
+    depth_mup_scale_lr: bool = False
+
+    # Cut v1 blocks for >=40% MFU
+    rove: bool = False
+    hisa: bool = False
+    use_goat_sink_prior: bool = False
+    use_composable_gated_attn: bool = False
+    use_gated_norm: bool = False
+    use_hybrid_norm: bool = False
+    use_attn_res: bool = False
+    attn_res_split_qkv: bool = False
+    attn_res_split_qkv_triton: bool = False
+    lattice_enabled: bool = False
+    lattice_layers: list[int] = field(default_factory=list)
+    lattice_adamw: bool = False
+    use_engram: bool = False
+    engram_layers: list[int] = field(default_factory=list)
+
+    # Tokenizer & training defaults (300B WSD: 240B trunk + 60B cooldown)
+    tokenizer_backend: str = "huggingface"
+    tokenizer_name: str = "Qwen/Qwen3-1.7B"
+    z_loss_weight: float = 1e-4
+    grad_clip: float = 1.0
+    learning_rate: float = 0.01
+    optimizer_name: str = "Aurora"
+    optimizer_args: dict = field(
+        default_factory=lambda: {
+            "weight_decay": 0.008,
+            "mu": 0.95,
+            "nesterov": True,
+            "pp_iterations": 2,
+            "pp_beta": 0.5,
+            "headwise_qk_aurora": True,
+            "sinkhorn_emb": True,
+            "sinkhorn_gamma": 0.0221,
+            "sinkhorn_beta": 0.95,
+            "sinkhorn_k": 11,
+            "sinkhorn_tau": 1e-3,
+            "sinkhorn_eps": 1e-20,
+        }
+    )
+
+    sequence_length: int = 4096
+    batch_size: int = 256  # 256 * 4096 = 1,048,576 tokens/step
+    device_batch_size: int = 8
+    context_schedule: str = ""
+    num_iterations: int = 228882  # 240B constant-LR trunk
+    warmup_iters: int = 1000
+    warmdown_iters: int = 0
+    final_lr_frac: float = 0.0

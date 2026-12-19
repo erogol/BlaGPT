@@ -27,6 +27,15 @@ def register_best_1b():
 
 
 @register_model
+def register_blagpt_v2():
+    from best_model_config import BlaGPTV2Config
+
+    from bla_gpt import GPT
+
+    return BlaGPTV2Config(), GPT
+
+
+@register_model
 def register_hyper_connections():
     """Dynamic Hyper-Connections with 4 residual streams."""
     from bla_gpt import GPT, GPTConfig

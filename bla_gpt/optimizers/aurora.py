@@ -162,6 +162,76 @@ def polar(G: torch.Tensor) -> torch.Tensor:
 
 
 @torch.no_grad()
+def _aurora_polar_transform(
+    update: torch.Tensor,
+    pp_iterations: int = 2,
+    pp_beta: float = 0.5,
+    eps: float = 1e-7,
+) -> torch.Tensor:
+    """Leverage-uniform polar transform supporting both 2D (m, n) and batched 3D (H, m, n)."""
+    m, n = update.size(-2), update.size(-1)
+    if m == n:
+        return polar(update)
+    transposed = m < n
+    if transposed:
+        update = update.mT
+        m, n = n, m
+    G32 = update.to(torch.float32)
+    target_row_sq = n / m
+    row_norm = G32.norm(dim=-1, keepdim=True).clamp_(min=eps)
+    D = 1.0 / row_norm
+    for k in range(pp_iterations):
+        U = polar(D * G32)
+        if k < pp_iterations - 1:
+            row_sq = U.to(torch.float32).pow(2).sum(dim=-1, keepdim=True).clamp_(min=eps * eps)
+            D = D * (target_row_sq / row_sq).pow(pp_beta)
+    return U.mT if transposed else U
+
+
+@torch.no_grad()
+def sinkhorn_momentum_update(
+    W: torch.Tensor,
+    G: torch.Tensor,
+    momentum: torch.Tensor,
+    eta: float,
+    gamma: float = 0.18,
+    beta: float = 0.95,
+    K: int = 11,
+    tau: float = 1e-3,
+    eps: float = 1e-20,
+    finite_acc=None,
+) -> torch.Tensor:
+    """DeepSeek-V4.1-Flash §2.5 Algorithm 1: Nesterov momentum + Sinkhorn row/col balancing.
+
+    No weight decay. Uses only 1 momentum buffer (same memory as Aurora, 50% of AdamW).
+    """
+    if W.ndim != 2:
+        raise ValueError(f"sinkhorn_momentum_update expects 2D weight, got {tuple(W.shape)}")
+    momentum.lerp_(G, 1.0 - beta)
+    g_hat = G.lerp(momentum, beta)
+    U = g_hat.float()
+    rho = U.norm(dim=1)
+    rho_bar = rho.mean()
+    mask = rho <= (tau * rho_bar)
+    if mask.any():
+        U[mask] = 0.0
+    for k in range(1, K + 1):
+        if k % 2 == 1:
+            U.div_(U.norm(dim=1, keepdim=True).add_(eps))
+        else:
+            U.div_(U.norm(dim=0, keepdim=True).add_(eps))
+    n = U.size(1)
+    U.mul_(math.sqrt(n))
+    if finite_acc is not None:
+        finite_acc.append((tuple(W.shape), U.isfinite().all()))
+    elif not U.isfinite().all():
+        raise RuntimeError(f"sinkhorn produced non-finite update for shape {tuple(W.shape)}")
+    eta_tilde = gamma * eta
+    W.add_(U.to(W.dtype), alpha=-eta_tilde)
+    return W
+
+
+@torch.no_grad()
 def aurora(
     W,
     G,
@@ -191,6 +261,9 @@ def aurora(
     normuon_eps=1e-10,
     skip_momentum_update=False,
     finite_acc=None,
+    headwise_mode=None,
+    headwise_n_heads=0,
+    headwise_head_dim=0,
 ):
     """Aurora update rule. Vendored from aurora-release/src/aurora.py.
 
@@ -254,42 +327,53 @@ def aurora(
         # F104: head of the matrix that gets whitened (paper: PowerIter(M)).
         head_u, head_v = top_singular_pair(update, iters=samuon_power_iters)
     # Aurora's leverage-uniform polar via diagonal preconditioning.
-    m, n = update.size(-2), update.size(-1)
-    if m == n:
-        # Square: standard polar (no leverage freedom to exploit).
-        update = polar(update)
+    if headwise_mode == "q":
+        # DeepSeek-V4.1-Flash §2.5: split Q projection by attention head (H, D_h, d)
+        H = headwise_n_heads
+        Dh = headwise_head_dim
+        d_in = update.size(-1)
+        u_q = update.view(H, Dh, d_in)
+        u_q = _aurora_polar_transform(u_q, pp_iterations=pp_iterations, pp_beta=pp_beta, eps=eps)
+        update = u_q.reshape(H * Dh, d_in)
+        if rms_match:
+            update *= 0.2 * (max(Dh, d_in) ** 0.5)
+        else:
+            update *= max(1.0, Dh / d_in) ** 0.5
+    elif headwise_mode == "kv":
+        # DeepSeek-V4.1-Flash §2.5: split K (first half of kv_proj) by KV head; keep V full-matrix
+        H_kv = headwise_n_heads
+        Dh = headwise_head_dim
+        half = H_kv * Dh
+        d_in = update.size(-1)
+        if update.size(0) != 2 * half:
+            raise ValueError(f"kv headwise expected 2*{half} rows, got {update.size(0)}")
+        u_k = update[:half].view(H_kv, Dh, d_in)
+        u_k = _aurora_polar_transform(u_k, pp_iterations=pp_iterations, pp_beta=pp_beta, eps=eps).reshape(half, d_in)
+        u_v = _aurora_polar_transform(update[half:], pp_iterations=pp_iterations, pp_beta=pp_beta, eps=eps)
+        if rms_match:
+            u_k = u_k * (0.2 * (max(Dh, d_in) ** 0.5))
+            u_v = u_v * (0.2 * (max(half, d_in) ** 0.5))
+        else:
+            u_k = u_k * (max(1.0, Dh / d_in) ** 0.5)
+            u_v = u_v * (max(1.0, half / d_in) ** 0.5)
+        update = torch.cat([u_k, u_v], dim=0)
     else:
-        # For wide G, transpose to tall, apply, transpose back.
-        # polar(G * D) = polar(D * G^T)^T
-        transposed = m < n
-        if transposed:
-            update = update.mT
-            m, n = n, m
-        G32 = update.to(torch.float32)
-        target_row_sq = n / m
-        row_norm = G32.norm(dim=-1, keepdim=True).clamp_(min=eps)
-        D = 1.0 / row_norm
-        for k in range(pp_iterations):
-            U = polar(D * G32)
-            if k < pp_iterations - 1:
-                row_sq = U.to(torch.float32).pow(2).sum(dim=-1, keepdim=True).clamp_(min=eps * eps)
-                D = D * (target_row_sq / row_sq).pow(pp_beta)
-        update = U.mT if transposed else U
-    if samuon_lite:
-        gamma_t = samuon_gamma_t(samuon_gamma, step, samuon_warmup_steps)
-        update = samuon_lite_reallocate(update, head_u, head_v, gamma_t)
-    if normuon:
-        if normuon_v is None:
-            raise ValueError("normuon=True requires a normuon_v buffer")
-        update = normuon_row_normalize(update, normuon_v, beta2=normuon_beta2, eps=normuon_eps)
-    if rms_match:
-        # Kimi-style RMS matching (arXiv:2502.16982): scale the polar update so its
-        # entry-wise RMS is ~0.2 for every matrix shape (matches AdamW's typical
-        # update RMS, makes one global lr work across layers of different widths).
-        update *= 0.2 * (max(G.size(-2), G.size(-1)) ** 0.5)
-    else:
-        # Spectral aspect-ratio scaling (Muon convention). Bit-identical to F99.
-        update *= max(1, G.size(-2) / G.size(-1)) ** 0.5
+        update = _aurora_polar_transform(update, pp_iterations=pp_iterations, pp_beta=pp_beta, eps=eps)
+        if samuon_lite:
+            gamma_t = samuon_gamma_t(samuon_gamma, step, samuon_warmup_steps)
+            update = samuon_lite_reallocate(update, head_u, head_v, gamma_t)
+        if normuon:
+            if normuon_v is None:
+                raise ValueError("normuon=True requires a normuon_v buffer")
+            update = normuon_row_normalize(update, normuon_v, beta2=normuon_beta2, eps=normuon_eps)
+        if rms_match:
+            # Kimi-style RMS matching (arXiv:2502.16982): scale the polar update so its
+            # entry-wise RMS is ~0.2 for every matrix shape (matches AdamW's typical
+            # update RMS, makes one global lr work across layers of different widths).
+            update *= 0.2 * (max(G.size(-2), G.size(-1)) ** 0.5)
+        else:
+            # Spectral aspect-ratio scaling (Muon convention). Bit-identical to F99.
+            update *= max(1, G.size(-2) / G.size(-1)) ** 0.5
     if finite_acc is not None:
         finite_acc.append((tuple(W.shape), update.isfinite().all()))
     elif not update.isfinite().all():
@@ -348,6 +432,13 @@ class Aurora(torch.optim.Optimizer):
         sgd_m_params=None,
         sgd_m_lr=0.01,
         sgd_m_momentum=0.99,
+        sinkhorn_params=None,
+        sinkhorn_lr=None,
+        sinkhorn_gamma=0.18,
+        sinkhorn_beta=0.95,
+        sinkhorn_k=11,
+        sinkhorn_tau=1e-3,
+        sinkhorn_eps=1e-20,
         weight_decay=0.025,
         mu=0.95,
         nesterov=True,
@@ -372,6 +463,10 @@ class Aurora(torch.optim.Optimizer):
         normuon_eps=1e-10,
         **kwargs,
     ):
+        if kwargs:
+            raise TypeError(
+                f"Aurora received unknown keyword argument(s): {sorted(kwargs)}"
+            )
         defaults = dict(
             lr=lr,
             weight_decay=weight_decay,
@@ -400,16 +495,31 @@ class Aurora(torch.optim.Optimizer):
         aurora_params = list(aurora_params) if aurora_params is not None else []
         adamw_params = list(adamw_params) if adamw_params is not None else []
         sgd_m_params = list(sgd_m_params) if sgd_m_params is not None else []
+        sinkhorn_params = list(sinkhorn_params) if sinkhorn_params is not None else []
+        param_groups = [dict(params=aurora_params + adamw_params, **defaults)]
         if sgd_m_params:
-            param_groups = [
-                dict(params=aurora_params + adamw_params, **defaults),
+            param_groups.append(
                 dict(
                     params=sgd_m_params,
                     lr=sgd_m_lr,
                     momentum=sgd_m_momentum,
                     use_sgd_m=True,
-                ),
-            ]
+                )
+            )
+        if sinkhorn_params:
+            param_groups.append(
+                dict(
+                    params=sinkhorn_params,
+                    lr=lr if sinkhorn_lr is None else sinkhorn_lr,
+                    sinkhorn_gamma=sinkhorn_gamma,
+                    sinkhorn_beta=sinkhorn_beta,
+                    sinkhorn_k=sinkhorn_k,
+                    sinkhorn_tau=sinkhorn_tau,
+                    sinkhorn_eps=sinkhorn_eps,
+                    use_sinkhorn=True,
+                )
+            )
+        if len(param_groups) > 1:
             super().__init__(param_groups, defaults)
         else:
             super().__init__(aurora_params + adamw_params, defaults)
@@ -418,6 +528,9 @@ class Aurora(torch.optim.Optimizer):
             self.state[p]["use_aurora"] = True
         for p in adamw_params:
             self.state[p]["use_aurora"] = False
+        # Parameter-keyed head-wise Aurora metadata: kept outside self.state so
+        # Optimizer.load_state_dict()'s recursive _cast never mangles strings.
+        self._headwise_meta: dict[torch.Tensor, tuple[str, int, int]] = {}
 
     @torch.no_grad()
     def step(self, closure=None):
@@ -428,6 +541,34 @@ class Aurora(torch.optim.Optimizer):
 
         for group in self.param_groups:
             lr = group["lr"]
+
+            ############################
+            # Sinkhorn group (DS-V4.1) #
+            ############################
+            if group.get("use_sinkhorn", False):
+                finite_sh = []
+                for p in group["params"]:
+                    g = p.grad
+                    if g is None:
+                        continue
+                    state = self.state[p]
+                    if "sinkhorn_momentum_buffer" not in state:
+                        state["sinkhorn_momentum_buffer"] = torch.zeros_like(p.data)
+                    sinkhorn_momentum_update(
+                        p.data,
+                        g,
+                        state["sinkhorn_momentum_buffer"],
+                        eta=lr,
+                        gamma=group["sinkhorn_gamma"],
+                        beta=group["sinkhorn_beta"],
+                        K=group["sinkhorn_k"],
+                        tau=group["sinkhorn_tau"],
+                        eps=group["sinkhorn_eps"],
+                        finite_acc=finite_sh,
+                    )
+                if finite_sh and not torch.stack([f for _, f in finite_sh]).all().item():
+                    raise RuntimeError("sinkhorn produced non-finite update")
+                continue
 
             ############################
             #   SGD-M group (F102)    #
@@ -531,6 +672,9 @@ class Aurora(torch.optim.Optimizer):
                         normuon_eps=group.get("normuon_eps", 1e-10),
                         skip_momentum_update=True,
                         finite_acc=finite_acc,
+                        headwise_mode=(self._headwise_meta[p][0] if p in self._headwise_meta else None),
+                        headwise_n_heads=(self._headwise_meta[p][1] if p in self._headwise_meta else 0),
+                        headwise_head_dim=(self._headwise_meta[p][2] if p in self._headwise_meta else 0),
                     )
                 # Pack owned params per (rank_id, dtype) into one flat buffer so NVLink
                 # runs ~world_size broadcasts instead of one per parameter tensor.
@@ -592,6 +736,9 @@ class Aurora(torch.optim.Optimizer):
                         normuon_beta2=group.get("normuon_beta2", 0.95),
                         normuon_eps=group.get("normuon_eps", 1e-10),
                         finite_acc=finite_acc,
+                        headwise_mode=(self._headwise_meta[p][0] if p in self._headwise_meta else None),
+                        headwise_n_heads=(self._headwise_meta[p][1] if p in self._headwise_meta else 0),
+                        headwise_head_dim=(self._headwise_meta[p][2] if p in self._headwise_meta else 0),
                     )
 
             if finite_acc:

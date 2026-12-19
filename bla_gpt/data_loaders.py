@@ -14,6 +14,7 @@ import json
 import math
 import os
 import queue
+import random
 import threading
 import time
 from dataclasses import dataclass, field
@@ -267,6 +268,7 @@ class HFDatasetConfig(Coqpit):
     dataset_config: Optional[str] = "sample-10BT"
     split: str = "train"
     text_column: str = "text"
+    data_files: Optional[Any] = None
     streaming: bool = True
     shuffle_buffer_size: int = 10000
     seed: int = 42
@@ -387,12 +389,15 @@ class HFStreamingDataLoader:
             disable_progress_bar()
 
         def _load():
-            return load_dataset(
-                self.config.dataset_name,
-                self.config.dataset_config,
+            kw: Dict[str, Any] = dict(
                 split=self.config.split,
                 streaming=self.config.streaming,
             )
+            if self.config.data_files is not None:
+                kw["data_files"] = self.config.data_files
+            if self.config.dataset_config is not None:
+                return load_dataset(self.config.dataset_name, self.config.dataset_config, **kw)
+            return load_dataset(self.config.dataset_name, **kw)
 
         if self._base_dataset_template is not None:
             ds = copy.deepcopy(self._base_dataset_template)
@@ -693,6 +698,302 @@ class HFStreamingDataLoader:
         if self.device == "cuda":
             return x.cuda(non_blocking=True), y.cuda(non_blocking=True)
         return x, y
+
+
+class MixedHFStreamingDataLoader:
+    """Deterministic, checkpointable multi-source HuggingFace streaming data loader.
+
+    Draws documents from weighted public HF streaming sources, tracks unique vs
+    repeated tokens per source (PRETRAINING.md §4.1), skips held-out validation
+    documents per source, overlaps HTTP+tokenization with GPU steps via a single
+    background prefetch queue, and supports exact state_dict()/load_state_dict().
+    """
+
+    def __init__(
+        self,
+        sources: List[Dict[str, Any]],
+        tokenizer,
+        batch_size: int,
+        seq_length: int,
+        process_rank: int,
+        num_processes: int,
+        seed: int = 1337,
+        prefetch_batches: int = 8,
+        max_retries: int = 10,
+        retry_base_delay: float = 2.0,
+        retry_max_delay: float = 60.0,
+        sleep_fn: Optional[Callable[[float], None]] = None,
+        device: Optional[str] = None,
+    ):
+        if not sources:
+            raise ValueError("MixedHFStreamingDataLoader requires at least one source")
+        self.source_specs: List[Dict[str, Any]] = [dict(s) for s in sources]
+        self.tokenizer = tokenizer
+        self.batch_size = int(batch_size)
+        self.seq_length = int(seq_length)
+        self.process_rank = int(process_rank)
+        self.num_processes = int(num_processes)
+        self.seed = int(seed)
+        self.prefetch_batches = int(prefetch_batches)
+        self._sleep = sleep_fn if sleep_fn is not None else time.sleep
+        self.device = device if device is not None else ("cuda" if torch.cuda.is_available() else "cpu")
+
+        weights = [float(s["weight"]) for s in self.source_specs]
+        if any(w <= 0.0 for w in weights):
+            raise ValueError(f"All source weights must be > 0, got {weights}")
+        total_w = sum(weights)
+        self.weights = [w / total_w for w in weights]
+        self._cum_weights: List[float] = []
+        acc = 0.0
+        for w in self.weights:
+            acc += w
+            self._cum_weights.append(acc)
+        self._cum_weights[-1] = 1.0
+
+        self._rng = random.Random(self.seed + self.process_rank * 9973)
+        self._sources: List[HFStreamingDataLoader] = []
+        self._source_names: List[str] = []
+        self._stats: Dict[str, Dict[str, int]] = {}
+        for idx, spec in enumerate(self.source_specs):
+            name = str(spec.get("name") or f"src_{idx}")
+            self._source_names.append(name)
+            self._stats[name] = {
+                "unique_tokens": 0,
+                "repeated_tokens": 0,
+                "total_tokens": 0,
+                "docs": 0,
+                "epochs": 0,
+            }
+            cfg = HFDatasetConfig(
+                dataset_name=str(spec["dataset_name"]),
+                dataset_config=spec.get("dataset_config", None),
+                split=str(spec.get("split", "train")),
+                text_column=str(spec.get("text_column", "text")),
+                data_files=spec.get("data_files", None),
+                shuffle_buffer_size=int(spec.get("shuffle_buffer_size", 10000)),
+                seed=int(spec.get("seed", self.seed + idx * 1009)),
+                skip_samples=int(spec.get("skip_samples", 0)),
+                prefetch_batches=0,
+                max_retries=int(spec.get("max_retries", max_retries)),
+                retry_base_delay=float(spec.get("retry_base_delay", retry_base_delay)),
+                retry_max_delay=float(spec.get("retry_max_delay", retry_max_delay)),
+            )
+            loader = HFStreamingDataLoader(
+                cfg,
+                tokenizer,
+                batch_size=self.batch_size,
+                seq_length=self.seq_length,
+                process_rank=self.process_rank,
+                num_processes=self.num_processes,
+                sleep_fn=self._sleep,
+                device="cpu",
+            )
+            self._sources.append(loader)
+
+        self._token_buffer: List[int] = []
+        self.ntok_total: int = 0
+        self._producer_ntok_total: int = 0
+        self._prefetch_queue: Optional[queue.Queue] = None
+        self._prefetch_thread: Optional[threading.Thread] = None
+        self._stop_event = threading.Event()
+
+        self._last_cursor: Dict[str, Any] = self._capture_cursor_snapshot(ntok_total=0)
+        self._start_prefetch()
+
+    def _capture_cursor_snapshot(self, ntok_total: int) -> Dict[str, Any]:
+        return {
+            "version": 1,
+            "mixed": True,
+            "rng_state": self._rng.getstate(),
+            "token_buffer": list(self._token_buffer),
+            "ntok_total": int(ntok_total),
+            "batch_size": self.batch_size,
+            "seq_length": self.seq_length,
+            "process_rank": self.process_rank,
+            "num_processes": self.num_processes,
+            "sources": [s._capture_cursor_snapshot(ntok_total=0) for s in self._sources],
+            "stats": copy.deepcopy(self._stats),
+        }
+
+    def _stop_prefetch(self) -> None:
+        self._stop_event.set()
+        if self._prefetch_queue is not None:
+            while True:
+                try:
+                    self._prefetch_queue.get_nowait()
+                except queue.Empty:
+                    break
+        if self._prefetch_thread is not None and self._prefetch_thread.is_alive():
+            self._prefetch_thread.join(timeout=5.0)
+        self._prefetch_thread = None
+        self._prefetch_queue = None
+        self._stop_event.clear()
+
+    def _start_prefetch(self) -> None:
+        if self.prefetch_batches <= 0:
+            self._prefetch_queue = None
+            self._prefetch_thread = None
+            return
+        self._stop_event.clear()
+        self._prefetch_queue = queue.Queue(maxsize=self.prefetch_batches)
+        self._prefetch_thread = threading.Thread(
+            target=self._prefetch_worker,
+            name=f"hf-mixed-prefetch-r{self.process_rank}",
+            daemon=True,
+        )
+        self._prefetch_thread.start()
+
+    def _prefetch_worker(self) -> None:
+        q = self._prefetch_queue
+        assert q is not None
+        while not self._stop_event.is_set():
+            try:
+                item = self._produce_batch()
+            except Exception as exc:
+                while not self._stop_event.is_set():
+                    try:
+                        q.put((_PREFETCH_ERROR, exc), timeout=0.05)
+                        return
+                    except queue.Full:
+                        continue
+                return
+            while not self._stop_event.is_set():
+                try:
+                    q.put(item, timeout=0.05)
+                    break
+                except queue.Full:
+                    continue
+
+    def close(self) -> None:
+        self._stop_prefetch()
+
+    def __del__(self):
+        try:
+            self._stop_prefetch()
+        except Exception:
+            pass
+
+    def reset(self) -> None:
+        self._stop_prefetch()
+        self._token_buffer = []
+        self.ntok_total = 0
+        self._producer_ntok_total = 0
+        self._rng = random.Random(self.seed + self.process_rank * 9973)
+        for name, src in zip(self._source_names, self._sources):
+            src.reset()
+            self._stats[name] = {
+                "unique_tokens": 0,
+                "repeated_tokens": 0,
+                "total_tokens": 0,
+                "docs": 0,
+                "epochs": 0,
+            }
+        self._last_cursor = self._capture_cursor_snapshot(ntok_total=0)
+        self._start_prefetch()
+
+    def set_batch_seq(self, batch_size: int, seq_length: int) -> None:
+        new_bs = int(batch_size)
+        new_seq = int(seq_length)
+        if new_bs == self.batch_size and new_seq == self.seq_length:
+            return
+        cursor = copy.deepcopy(self._last_cursor)
+        self.batch_size = new_bs
+        self.seq_length = new_seq
+        cursor["batch_size"] = new_bs
+        cursor["seq_length"] = new_seq
+        self.load_state_dict(cursor)
+
+    def state_dict(self) -> Dict[str, Any]:
+        return copy.deepcopy(self._last_cursor)
+
+    def load_state_dict(self, state: Dict[str, Any]) -> None:
+        self._stop_prefetch()
+        self._rng.setstate(state["rng_state"])
+        self._token_buffer = list(state.get("token_buffer", []))
+        ntok_total = int(state.get("ntok_total", 0))
+        self.ntok_total = ntok_total
+        self._producer_ntok_total = ntok_total
+        src_states = state.get("sources", [])
+        if len(src_states) != len(self._sources):
+            raise ValueError(
+                f"MixedHFStreamingDataLoader source count mismatch: {len(src_states)} vs {len(self._sources)}"
+            )
+        for src, ss in zip(self._sources, src_states):
+            src.load_state_dict(ss)
+        saved_stats = state.get("stats")
+        if saved_stats:
+            self._stats = copy.deepcopy(saved_stats)
+        self._last_cursor = self._capture_cursor_snapshot(ntok_total=ntok_total)
+        self._start_prefetch()
+
+    def _pick_source_idx(self) -> int:
+        r = self._rng.random()
+        for idx, cw in enumerate(self._cum_weights):
+            if r <= cw:
+                return idx
+        return len(self._sources) - 1
+
+    def _fill_buffer(self, min_tokens: int) -> None:
+        eos_id = self.tokenizer.eos_token_id
+        while len(self._token_buffer) < min_tokens:
+            idx = self._pick_source_idx()
+            src = self._sources[idx]
+            name = self._source_names[idx]
+            example = src._next_example_with_retry()
+            text = example.get(src.config.text_column, "")
+            if not text:
+                continue
+            tokens = self.tokenizer.encode(text)
+            tokens.append(eos_id)
+            n_tok = len(tokens)
+            self._token_buffer.extend(tokens)
+            st = self._stats[name]
+            st["docs"] += 1
+            st["total_tokens"] += n_tok
+            st["epochs"] = int(src._epoch)
+            if src._epoch == 0:
+                st["unique_tokens"] += n_tok
+            else:
+                st["repeated_tokens"] += n_tok
+
+    def _produce_batch(self) -> Tuple[torch.Tensor, torch.Tensor, Dict[str, Any]]:
+        B, T = self.batch_size, self.seq_length
+        needed_tokens = B * T + 1
+        self._fill_buffer(needed_tokens)
+        batch_tokens = self._token_buffer[:needed_tokens]
+        self._token_buffer = self._token_buffer[needed_tokens - 1 :]
+        buf = torch.tensor(batch_tokens, dtype=torch.long)
+        x = buf[:-1].view(B, T)
+        y = buf[1:].view(B, T)
+        self._producer_ntok_total += B * T
+        cursor = self._capture_cursor_snapshot(ntok_total=self._producer_ntok_total)
+        return x, y, cursor
+
+    def next_batch(self) -> Tuple[torch.Tensor, torch.Tensor]:
+        if self._prefetch_queue is not None:
+            item = self._prefetch_queue.get()
+            if len(item) == 2 and item[0] is _PREFETCH_ERROR:
+                raise item[1]
+            x, y, cursor = item
+        else:
+            x, y, cursor = self._produce_batch()
+        self._last_cursor = cursor
+        self.ntok_total = cursor["ntok_total"]
+        if self.device == "cuda":
+            return x.cuda(non_blocking=True), y.cuda(non_blocking=True)
+        return x, y
+
+    def format_source_stats(self) -> str:
+        stats = self._last_cursor.get("stats", self._stats)
+        parts = []
+        for name, w in zip(self._source_names, self.weights):
+            st = stats.get(name, {})
+            u = st.get("unique_tokens", 0)
+            r = st.get("repeated_tokens", 0)
+            t = st.get("total_tokens", 0)
+            ep = st.get("epochs", 0)
+            parts.append(f"{name}(w={w:.2f},u={u/1e6:.1f}M,r={r/1e6:.1f}M,t={t/1e6:.1f}M,ep={ep})")
+        return " | ".join(parts)
 
 
 class CachedHFValidationLoader:

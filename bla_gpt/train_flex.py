@@ -28,6 +28,7 @@ from data_loaders import (
     ByteDataShard,
     DistributedDataLoader,
     HFStreamingDataLoader,
+    MixedHFStreamingDataLoader,
     HFDatasetConfig,
     CachedHFValidationLoader,
     SLMShardDataLoader,
@@ -554,6 +555,10 @@ class Hyperparameters(Coqpit):
     hf_prefetch_batches: int = field(
         default=4,
         metadata={"help": "Number of batches to prefetch in a background thread for HF streaming (0 disables)"}
+    )
+    hf_mix_config: Optional[str] = field(
+        default=None,
+        metadata={"help": "Optional JSON file listing weighted HF streaming sources for MixedHFStreamingDataLoader"}
     )
     hf_max_retries: int = field(
         default=5,
@@ -1266,8 +1271,8 @@ class Trainer:
             text_column=self.args.hf_text_column,
             shuffle_buffer_size=0,  # No shuffling for validation - ensures consistent samples
             seed=self.args.seed,
-            # Take only N samples if using same source
-            take_samples=self.args.hf_val_samples if same_source else None,
+            # Take only N samples if using same source or mixed streaming config
+            take_samples=self.args.hf_val_samples if (same_source or self.args.hf_mix_config) else None,
             # Caching options
             cache_tokens=self.args.hf_cache_val_tokens,
             cache_dir=self.args.hf_val_cache_dir,
@@ -1278,14 +1283,33 @@ class Trainer:
         )
 
         try:
-            self.train_loader = HFStreamingDataLoader(
-                train_config,
-                self.tokenizer,
-                self.args.device_batch_size,
-                self.args.sequence_length,
-                self.rank,
-                self.world_size,
-            )
+            if self.args.hf_mix_config:
+                with open(self.args.hf_mix_config, "r") as f:
+                    mix_sources = json.load(f)
+                if self.is_master:
+                    print_rank0(f"  Mixed HF streaming config: {self.args.hf_mix_config} ({len(mix_sources)} sources)")
+                self.train_loader = MixedHFStreamingDataLoader(
+                    sources=mix_sources,
+                    tokenizer=self.tokenizer,
+                    batch_size=self.args.device_batch_size,
+                    seq_length=self.args.sequence_length,
+                    process_rank=self.rank,
+                    num_processes=self.world_size,
+                    seed=self.args.seed,
+                    prefetch_batches=self.args.hf_prefetch_batches,
+                    max_retries=self.args.hf_max_retries,
+                    retry_base_delay=self.args.hf_retry_base_delay,
+                    retry_max_delay=self.args.hf_retry_max_delay,
+                )
+            else:
+                self.train_loader = HFStreamingDataLoader(
+                    train_config,
+                    self.tokenizer,
+                    self.args.device_batch_size,
+                    self.args.sequence_length,
+                    self.rank,
+                    self.world_size,
+                )
 
             # Use cached loader for validation when caching is enabled
             if self.args.hf_cache_val_tokens:
@@ -2051,6 +2075,8 @@ class Trainer:
                     self._log_validation_results(
                         step, val_loss, training_time_ms, timed_steps
                     )
+                    if hasattr(self.train_loader, "format_source_stats"):
+                        print_rank0(f"step:{step} [mix_stats] {self.train_loader.format_source_stats()}")
                     if self.args.save_best_model and val_loss < self.best_val_loss:
                         self.best_val_loss = val_loss
                         self.save_best_model(step, val_loss)

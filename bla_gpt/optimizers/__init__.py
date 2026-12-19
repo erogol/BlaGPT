@@ -85,7 +85,9 @@ def describe_update_paths(
         if not any(key in name for key in name_keys):
             continue
         state = optimizer.state.get(p, {})
-        if "sgd_momentum_buffer" in state:
+        if "sinkhorn_momentum_buffer" in state:
+            path = "sinkhorn"
+        elif "sgd_momentum_buffer" in state:
             path = "sgd_m"
         elif "momentum_buffer" in state:
             path = "aurora"
@@ -249,6 +251,15 @@ def get_optimizer(
         optimizer_params = dict(optimizer_params)
         lm_head_sgd_m = optimizer_params.pop("lm_head_sgd_m", False)
         lm_head_sgd_lr = optimizer_params.pop("lm_head_sgd_lr", 0.01)
+        headwise_qk_aurora = optimizer_params.pop("headwise_qk_aurora", False)
+        sinkhorn_emb = optimizer_params.pop("sinkhorn_emb", False)
+        sinkhorn_lr = optimizer_params.pop("sinkhorn_lr", None)
+        sinkhorn_gamma = optimizer_params.pop("sinkhorn_gamma", 0.18)
+        sinkhorn_beta = optimizer_params.pop("sinkhorn_beta", 0.95)
+        sinkhorn_k = optimizer_params.pop("sinkhorn_k", 11)
+        sinkhorn_tau = optimizer_params.pop("sinkhorn_tau", 1e-3)
+        sinkhorn_eps = optimizer_params.pop("sinkhorn_eps", 1e-20)
+        adamw_emb = optimizer_params.pop("adamw_emb", False)
         aurora_params = [
             p
             for name, p in model.named_parameters()
@@ -260,11 +271,33 @@ def get_optimizer(
             if p.ndim < 2 or "embed_tokens" in name or "lm_head" in name
         ]
         sgd_m_params = []
+        sinkhorn_params = []
         # The tied tensor is the lm_head weight object. With weight tying the
         # input embedding (e.g. transformer.wte.weight) shares this object, so
         # named_parameters() yields it once under the embedding's name.
         head_tensor = getattr(getattr(model, "lm_head", None), "weight", None)
-        if lm_head_sgd_m:
+        wte_tensor = getattr(getattr(getattr(model, "transformer", None), "wte", None), "weight", None)
+        if sinkhorn_emb:
+            emb_list = []
+            seen_ids = set()
+            for t in (wte_tensor, head_tensor):
+                if t is not None and id(t) not in seen_ids:
+                    seen_ids.add(id(t))
+                    emb_list.append(t)
+            if not emb_list:
+                raise ValueError("sinkhorn_emb=True requires wte or lm_head weight")
+            sinkhorn_params = emb_list
+            aurora_params = [p for p in aurora_params if id(p) not in seen_ids]
+            adamw_params = [p for p in adamw_params if id(p) not in seen_ids]
+        elif adamw_emb:
+            seen_ids = {id(t) for t in (wte_tensor, head_tensor) if t is not None}
+            aurora_params = [p for p in aurora_params if id(p) not in seen_ids]
+            existing_adamw = {id(p) for p in adamw_params}
+            for t in (wte_tensor, head_tensor):
+                if t is not None and id(t) not in existing_adamw:
+                    adamw_params.append(t)
+                    existing_adamw.add(id(t))
+        elif lm_head_sgd_m:
             if head_tensor is None:
                 raise ValueError(
                     "lm_head_sgd_m=True requires model.lm_head.weight (the tied head tensor)"
@@ -278,7 +311,13 @@ def get_optimizer(
             for name, p in model.named_parameters():
                 if p is not head_tensor:
                     continue
-                if any(p is q for q in sgd_m_params):
+                if any(p is q for q in sinkhorn_params):
+                    eff_lr = lr if sinkhorn_lr is None else sinkhorn_lr
+                    rule = (
+                        f"sinkhorn(lr={eff_lr}, gamma={sinkhorn_gamma}, beta={sinkhorn_beta}, "
+                        f"K={sinkhorn_k}, tau={sinkhorn_tau}, eps={sinkhorn_eps}, wd=0.0)"
+                    )
+                elif any(p is q for q in sgd_m_params):
                     rule = f"sgd_m(lr={lm_head_sgd_lr}, momentum=0.99)"
                 elif any(p is q for q in aurora_params):
                     rule = "aurora"
@@ -327,6 +366,13 @@ def get_optimizer(
             adamw_params=adamw_params,
             sgd_m_params=sgd_m_params,
             sgd_m_lr=lm_head_sgd_lr,
+            sinkhorn_params=sinkhorn_params,
+            sinkhorn_lr=sinkhorn_lr,
+            sinkhorn_gamma=sinkhorn_gamma,
+            sinkhorn_beta=sinkhorn_beta,
+            sinkhorn_k=sinkhorn_k,
+            sinkhorn_tau=sinkhorn_tau,
+            sinkhorn_eps=sinkhorn_eps,
             **optimizer_params
         )
         if hidden_aurora_params:
@@ -339,6 +385,36 @@ def get_optimizer(
             opt.add_param_group(g)  # missing keys come from Aurora defaults
             for p in g["params"]:
                 opt.state[p]["use_aurora"] = False
+        if headwise_qk_aurora:
+            n_q, n_kv = 0, 0
+            n_head = int(cfg.n_head)
+            n_kv_head = int(getattr(cfg, "n_kv_head", n_head))
+            head_dim = int(cfg.n_embd) // n_head
+            for name, p in model.named_parameters():
+                clean = name.removeprefix("_orig_mod.")
+                if clean.endswith(".attn.q_proj.weight") and opt.state[p].get("use_aurora", False):
+                    opt._headwise_meta[p] = ("q", n_head, head_dim)
+                    n_q += 1
+                elif clean.endswith(".attn.kv_proj.weight") and opt.state[p].get("use_aurora", False):
+                    opt._headwise_meta[p] = ("kv", n_kv_head, head_dim)
+                    n_kv += 1
+            assert n_q == int(cfg.n_layer) and n_kv == int(cfg.n_layer), (
+                f"headwise_qk_aurora expected {cfg.n_layer} q_proj & kv_proj, got q={n_q} kv={n_kv}"
+            )
+            print(
+                f"[headwise_qk_aurora] tagged q_proj={n_q} (H={n_head}, D={head_dim}) "
+                f"kv_proj={n_kv} (H_kv={n_kv_head}, D={head_dim})"
+            )
+        # PRETRAINING.md §2.7: log effective optimizer hyperparameters at start.
+        print(
+            f"[optimizer_effective_hps] name=Aurora lr={lr} "
+            f"wd={opt.param_groups[0]['weight_decay']} mu={opt.param_groups[0]['mu']} "
+            f"nesterov={opt.param_groups[0]['nesterov']} "
+            f"pp_iterations={opt.param_groups[0]['pp_iterations']} "
+            f"pp_beta={opt.param_groups[0]['pp_beta']} "
+            f"headwise_qk_aurora={headwise_qk_aurora} sinkhorn_emb={sinkhorn_emb} "
+            f"n_groups={len(opt.param_groups)}"
+        )
         return opt
     elif optimizer_name.lower() == "adamw":
         valid_keys = {
