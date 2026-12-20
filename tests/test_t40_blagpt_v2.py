@@ -329,3 +329,139 @@ def test_mixed_hf_streaming_loader_lazy_prefetch_and_safe_resume(monkeypatch):
     loader.close()
     assert torch.equal(x2_ref, x2_res) and torch.equal(y2_ref, y2_res)
 
+
+def test_cached_hf_val_loader_uint32_for_large_vocab(tmp_path):
+    """CachedHFValidationLoader must store token IDs > 65535 as uint32 (v2)
+    without uint16 wrap-around, and automatically rebuild stale uint16 caches."""
+    import numpy as np
+    from data_loaders import CachedHFValidationLoader, DataShard, HFDatasetConfig
+
+    class _LargeVocabTokenizer:
+        vocab_size = 151669
+        eos_token_id = 151643
+
+        def encode(self, text):
+            # Mix low and high (> 65535) token IDs
+            return [100, 70000, 120000, 151640, 42, 99999]
+
+    class _FakeValDataset:
+        def __init__(self, n=10):
+            self._docs = [{"text": f"sample text {i}"} for i in range(n)]
+
+        def take(self, n):
+            return self._docs[:n]
+
+        def __iter__(self):
+            return iter(self._docs)
+
+    cfg = HFDatasetConfig(
+        dataset_name="fake/ds",
+        dataset_config="default",
+        split="train",
+        take_samples=10,
+        cache_dir=str(tmp_path),
+    )
+    tok = _LargeVocabTokenizer()
+    loader = CachedHFValidationLoader(
+        cfg, tok, batch_size=2, seq_length=8, process_rank=0, num_processes=1,
+        tokenizer_backend="huggingface", tokenizer_name="Qwen/Qwen3-1.7B",
+        device="cpu", base_dataset=_FakeValDataset(10),
+    )
+    assert loader._tokens.dtype == np.uint32
+    assert int(loader._tokens.max()) == 151643
+    x, y = loader.next_batch()
+    assert int(x.max().item()) > 65535 and int(y.max().item()) > 65535
+
+    # Reload from disk preserves uint32 values
+    loader_reload = CachedHFValidationLoader(
+        cfg, tok, batch_size=2, seq_length=8, process_rank=0, num_processes=1,
+        tokenizer_backend="huggingface", tokenizer_name="Qwen/Qwen3-1.7B",
+        device="cpu", base_dataset=_FakeValDataset(10),
+    )
+    assert loader_reload._tokens.dtype == np.uint32
+    assert np.array_equal(loader._tokens, loader_reload._tokens)
+
+    # Simulate a stale v1 uint16 cache on disk; loader must auto-rebuild to uint32
+    stale_header = np.zeros(256, dtype=np.int32)
+    stale_header[0] = DataShard.MAGIC_NUMBER
+    stale_header[1] = DataShard.VERSION
+    stale_header[2] = len(loader._tokens)
+    with open(loader.cache_path, "wb") as f:
+        f.write(stale_header.tobytes())
+        f.write(loader._tokens.astype(np.uint16).tobytes())
+
+    loader_rebuilt = CachedHFValidationLoader(
+        cfg, tok, batch_size=2, seq_length=8, process_rank=0, num_processes=1,
+        tokenizer_backend="huggingface", tokenizer_name="Qwen/Qwen3-1.7B",
+        device="cpu", base_dataset=_FakeValDataset(10),
+    )
+    assert loader_rebuilt._tokens.dtype == np.uint32
+    assert int(loader_rebuilt._tokens.max()) == 151643
+
+
+def test_mixed_hf_streaming_loader_token_weighted_and_v1_cursor_compat(monkeypatch):
+    """MixedHFStreamingDataLoader must balance emitted tokens (not document counts)
+    when sources have wildly different document lengths, and resume cleanly from
+    legacy v1 cursors lacking 'token_emitted'."""
+    from data_loaders import HFStreamingDataLoader, MixedHFStreamingDataLoader
+
+    class _LenTokenizer:
+        eos_token_id = 0
+
+        def encode(self, text):
+            return [1] * len(text)
+
+    class _FakeDataset:
+        def __init__(self, docs):
+            self._docs = list(docs)
+
+        def set_epoch(self, ep):
+            pass
+
+        def skip(self, n):
+            return _FakeDataset(self._docs[n:])
+
+        def __iter__(self):
+            return iter(self._docs)
+
+    # Short-doc source (weight 0.80, 10-char docs) vs long-doc source (weight 0.20, 200-char docs)
+    short_docs = [{"text": "a" * 9} for _ in range(500)]   # 10 tokens/doc incl eos
+    long_docs = [{"text": "b" * 199} for _ in range(500)]  # 200 tokens/doc incl eos
+
+    def _fake_build(self):
+        return _FakeDataset(short_docs if self.config.dataset_name == "ds_short" else long_docs)
+
+    monkeypatch.setattr(HFStreamingDataLoader, "_build_dataset", _fake_build)
+    specs = [
+        {"name": "short", "dataset_name": "ds_short", "weight": 0.80, "skip_samples": 0},
+        {"name": "long", "dataset_name": "ds_long", "weight": 0.20, "skip_samples": 0},
+    ]
+    tok = _LenTokenizer()
+    loader = MixedHFStreamingDataLoader(
+        specs, tok, batch_size=2, seq_length=64, process_rank=0, num_processes=1,
+        seed=42, prefetch_batches=0, device="cpu",
+    )
+    for _ in range(150):
+        loader.next_batch()
+    st = loader.state_dict()["stats"]
+    short_toks = st["short"]["total_tokens"]
+    long_toks = st["long"]["total_tokens"]
+    long_share = long_toks / (short_toks + long_toks)
+    # Document-weighted sampling would give long ~83% of tokens; token-weighted must stay near 20%
+    assert 0.16 <= long_share <= 0.24, f"Expected ~0.20 token share for long source, got {long_share:.3f}"
+
+    # Backward-compatible resume from legacy v1 cursor (no 'token_emitted' key)
+    legacy_state = loader.state_dict()
+    legacy_state.pop("token_emitted", None)
+    loader2 = MixedHFStreamingDataLoader(
+        specs, tok, batch_size=2, seq_length=64, process_rank=0, num_processes=1,
+        seed=42, prefetch_batches=0, device="cpu",
+    )
+    loader2.load_state_dict(legacy_state)
+    assert loader2._token_emitted == [0, 0]
+    x_next, y_next = loader2.next_batch()
+    assert x_next.shape == (2, 64) and y_next.shape == (2, 64)
+    loader.close()
+    loader2.close()
+
+

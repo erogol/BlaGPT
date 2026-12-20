@@ -95,6 +95,7 @@ class DataShard:
     MAGIC_NUMBER = 20240520
     HEADER_SIZE = 256 * 4
     VERSION = 1
+    VERSION_UINT32 = 2
 
     @staticmethod
     def peek_data_shard(filename: str) -> int:
@@ -109,7 +110,7 @@ class DataShard:
                 "---> HINT: Dataset encoding changed recently, re-run data prepro or refer again to README"
             )
             exit(1)
-        assert header[1] == DataShard.VERSION, "Unsupported version"
+        assert header[1] in (DataShard.VERSION, DataShard.VERSION_UINT32), "Unsupported version"
         return header[2]
 
     @staticmethod
@@ -118,9 +119,10 @@ class DataShard:
         with open(filename, "rb") as f:
             header = np.frombuffer(f.read(DataShard.HEADER_SIZE), dtype=np.int32)
             assert header[0] == DataShard.MAGIC_NUMBER, "Magic number mismatch"
-            assert header[1] == DataShard.VERSION, "Unsupported version"
+            assert header[1] in (DataShard.VERSION, DataShard.VERSION_UINT32), "Unsupported version"
             ntok = header[2]
-            tokens = np.frombuffer(f.read(), dtype=np.uint16)
+            dtype = np.uint32 if header[1] == DataShard.VERSION_UINT32 else np.uint16
+            tokens = np.frombuffer(f.read(), dtype=dtype)
 
         assert len(tokens) == ntok, "Token count mismatch"
         return tokens
@@ -791,6 +793,7 @@ class MixedHFStreamingDataLoader:
             self._sources.append(loader)
 
         self._token_buffer: List[int] = []
+        self._token_emitted: List[int] = [0] * len(self._sources)
         self.ntok_total: int = 0
         self._producer_ntok_total: int = 0
         self._prefetch_queue: Optional[queue.Queue] = None
@@ -806,6 +809,7 @@ class MixedHFStreamingDataLoader:
             "mixed": True,
             "rng_state": self._rng.getstate(),
             "token_buffer": list(self._token_buffer),
+            "token_emitted": list(self._token_emitted),
             "ntok_total": int(ntok_total),
             "batch_size": self.batch_size,
             "seq_length": self.seq_length,
@@ -888,6 +892,7 @@ class MixedHFStreamingDataLoader:
         self._stop_prefetch()
         with self._worker_lock:
             self._token_buffer = []
+            self._token_emitted = [0] * len(self._sources)
             self.ntok_total = 0
             self._producer_ntok_total = 0
             self._rng = random.Random(self.seed + self.process_rank * 9973)
@@ -935,9 +940,31 @@ class MixedHFStreamingDataLoader:
             saved_stats = state.get("stats")
             if saved_stats:
                 self._stats = copy.deepcopy(saved_stats)
+            saved_emitted = state.get("token_emitted")
+            if saved_emitted is not None and len(saved_emitted) == len(self._sources):
+                self._token_emitted = [int(v) for v in saved_emitted]
+            else:
+                self._token_emitted = [0] * len(self._sources)
             self._last_cursor = self._capture_cursor_snapshot(ntok_total=ntok_total)
 
     def _pick_source_idx(self) -> int:
+        total_emitted = sum(self._token_emitted)
+        if total_emitted > 0:
+            deficits = [
+                max(0.0, w * total_emitted - e)
+                for w, e in zip(self.weights, self._token_emitted)
+            ]
+            total_deficit = sum(deficits)
+            if total_deficit > 0.0:
+                r = self._rng.random() * total_deficit
+                acc = 0.0
+                for idx, d in enumerate(deficits):
+                    acc += d
+                    if r <= acc and d > 0.0:
+                        return idx
+                for idx in range(len(deficits) - 1, -1, -1):
+                    if deficits[idx] > 0.0:
+                        return idx
         r = self._rng.random()
         for idx, cw in enumerate(self._cum_weights):
             if r <= cw:
@@ -958,6 +985,7 @@ class MixedHFStreamingDataLoader:
             tokens.append(eos_id)
             n_tok = len(tokens)
             self._token_buffer.extend(tokens)
+            self._token_emitted[idx] += n_tok
             st = self._stats[name]
             st["docs"] += 1
             st["total_tokens"] += n_tok
@@ -1059,9 +1087,31 @@ class CachedHFValidationLoader:
         self._init_cache()
         self.reset()
 
+    def _needs_uint32(self, tokens: Optional[List[int]] = None) -> bool:
+        vocab_size = getattr(self.tokenizer, "vocab_size", 0) or 0
+        if vocab_size > 65535:
+            return True
+        if tokens and max(tokens) > 65535:
+            return True
+        return False
+
+    def _cache_needs_rebuild(self) -> bool:
+        if not os.path.exists(self.cache_path):
+            return True
+        if self._needs_uint32():
+            with open(self.cache_path, "rb") as f:
+                header = np.frombuffer(f.read(DataShard.HEADER_SIZE), dtype=np.int32)
+            if len(header) < 2 or header[1] != DataShard.VERSION_UINT32:
+                print_rank0(
+                    f"Existing validation cache {self.cache_path} uses uint16 (v{header[1] if len(header) >= 2 else '?'}) "
+                    f"with vocab_size={getattr(self.tokenizer, 'vocab_size', '?')} > 65535; rebuilding as uint32."
+                )
+                return True
+        return False
+
     def _init_cache(self):
         """Initialize cache: load existing or create new."""
-        if os.path.exists(self.cache_path):
+        if not self._cache_needs_rebuild():
             self._load_from_cache()
         else:
             self._create_cache()
@@ -1142,8 +1192,9 @@ class CachedHFValidationLoader:
             f"{total_utf8_bytes:,} UTF-8 bytes"
         )
 
-        # Convert to numpy array
-        self._tokens = np.array(all_tokens, dtype=np.uint16)
+        # Convert to numpy array (uint32 for vocab > 65535 so token IDs never wrap)
+        dtype = np.uint32 if self._needs_uint32(all_tokens) else np.uint16
+        self._tokens = np.array(all_tokens, dtype=dtype)
         self.ntok_total = len(self._tokens)
         self.total_utf8_bytes = total_utf8_bytes
         self.num_docs = sample_count
@@ -1160,7 +1211,11 @@ class CachedHFValidationLoader:
         # Create header (same format as DataShard)
         header = np.zeros(256, dtype=np.int32)
         header[0] = DataShard.MAGIC_NUMBER
-        header[1] = DataShard.VERSION
+        header[1] = (
+            DataShard.VERSION_UINT32
+            if self._tokens.dtype == np.uint32
+            else DataShard.VERSION
+        )
         header[2] = len(self._tokens)
 
         with open(self.cache_path, "wb") as f:
@@ -1214,7 +1269,7 @@ class CachedHFValidationLoader:
 
         # Extract tokens for this batch
         buf = self._tokens[self._current_position : self._current_position + needed_tokens]
-        buf = torch.tensor(buf.astype(np.int32), dtype=torch.long)
+        buf = torch.tensor(buf.astype(np.int64), dtype=torch.long)
 
         x = buf[:-1].view(B, T)
         y = buf[1:].view(B, T)
