@@ -252,3 +252,7 @@ Nano GPT - [link](https://github.com/karpathy/nanoGPT)
 Modded NanoGPT - [link](https://github.com/KellerJordan/modded-nanogpt)
 
 Thanks to @xumingyu2021 for memory friendly implementation of the Differential Attention
+
+## License
+
+[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE): MIT-style terms for everyone except Anthropic, PBC. Third-party code keeps its own license; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
