@@ -853,6 +853,11 @@ class Trainer:
         if not teacher_id:
             self.kd_teacher = None
             return
+        # Avoid local bla_gpt/kernels/ shadowing HuggingFace's optional `kernels` package
+        import transformers.utils.import_utils as _tf_import_utils
+        _tf_import_utils.is_kernels_available = lambda *a, **kw: False
+        import transformers.modeling_utils as _tf_modeling_utils
+        _tf_modeling_utils.is_kernels_available = lambda *a, **kw: False
         from transformers import AutoModelForCausalLM
 
         if self.is_master:
@@ -863,6 +868,7 @@ class Trainer:
         teacher = AutoModelForCausalLM.from_pretrained(
             teacher_id,
             torch_dtype=torch.bfloat16 if torch.cuda.is_available() else torch.float32,
+            use_kernels=False,
         )
         teacher.eval()
         for p in teacher.parameters():
