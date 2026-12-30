@@ -1,0 +1,58 @@
+{
+  "pairs": {
+    "falcon1": {
+      "control": "delta_unshifted",
+      "gain_s1337": 0.000800000000000356,
+      "gain_s2027": null,
+      "verdict": "no signal"
+    },
+    "falcon1a": {
+      "control": "inner_unshifted",
+      "gain_s1337": 0.0019499999999998963,
+      "gain_s2027": null,
+      "verdict": "no signal"
+    }
+  },
+  "versus_fastcore": {
+    "delta_unshifted": {
+      "gain_s1337": -0.06320000000000014,
+      "gain_s2027": null,
+      "verdict": "do not adopt"
+    },
+    "falcon1": {
+      "gain_s1337": -0.06239999999999979,
+      "gain_s2027": null,
+      "verdict": "do not adopt"
+    },
+    "inner_unshifted": {
+      "gain_s1337": -0.12674999999999992,
+      "gain_s2027": null,
+      "verdict": "do not adopt"
+    },
+    "falcon1a": {
+      "gain_s1337": -0.12480000000000002,
+      "gain_s2027": null,
+      "verdict": "do not adopt"
+    }
+  },
+  "sensitivity": {
+    "seed 1337": {
+      "common_time_min": 44.441649,
+      "common_step": 625,
+      "mean_bpb_at_time": {
+        "fastcore": 1.109349978149282,
+        "delta_unshifted": 1.173013921158595,
+        "falcon1": 1.1722349889841688,
+        "inner_unshifted": 1.2378240725246394,
+        "falcon1a": 1.2360457536668812
+      },
+      "mean_bpb_at_step": {
+        "fastcore": 1.18195,
+        "delta_unshifted": 1.2314,
+        "falcon1": 1.2325,
+        "inner_unshifted": 1.25805,
+        "falcon1a": 1.25455
+      }
+    }
+  }
+}
