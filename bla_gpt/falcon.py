@@ -39,6 +39,34 @@ FALCON_VARIANTS = {
 }
 
 
+def falcon_causal_conv(x, conv, history=None, real=None):
+    """Depthwise causal convolution, with an exact three-token cache for generation.
+
+    x: [B, T, C]. history: (last raw projections [B, 3, C], valid count [B]).
+    Padding is removed before convolution, so it creates no local context.
+    The batch loop runs only with a cache; training uses one grouped convolution.
+    """
+    B, T, C = x.shape
+    if history is None:
+        return F.silu(conv(x.transpose(1, 2))[:, :, :T].transpose(1, 2)), None
+    previous, previous_count = history
+    if real is None:
+        real = torch.ones(B, T, dtype=torch.bool, device=x.device)
+    out = torch.zeros_like(x)
+    new_previous = torch.zeros_like(previous)
+    new_count = torch.zeros_like(previous_count)
+    for b in range(B):
+        before = int(previous_count[b].item())
+        full = torch.cat([previous[b, :before], x[b, real[b]]], dim=0)
+        if full.shape[0]:
+            y = F.silu(conv(full.T[None])[:, :, :full.shape[0]][0].T)
+            out[b, real[b]] = y[before:]
+            keep = min(3, full.shape[0])
+            new_previous[b, 3 - keep:] = full[-keep:]
+            new_count[b] = keep
+    return out, (new_previous, new_count)
+
+
 def falcon_scan(q, k, v, beta, lam_bar, *, shift, regression, chunk_size, state=None, real=None,
                 eps=1e-6, eps_gamma=1e-4):
     """Chunk-parallel forward of one Falcon layer.
@@ -141,9 +169,9 @@ def falcon_scan(q, k, v, beta, lam_bar, *, shift, regression, chunk_size, state=
 class FalconAttention(Attention):
     """Recurrent replacement for softmax attention with the same q/kv/c projections.
 
-    Q and K get the QK RMSNorm of the base layer. There is no rotary embedding
-    and no short convolution: the recurrence carries the order. beta in (0, 2)
-    and lam_bar in (0, 1) come from the layer input, one pair per KV head.
+    Q and K get the QK RMSNorm of the base layer. There is no rotary embedding.
+    A depthwise causal convolution (kernel 4) and SiLU follow each Q/K/V projection.
+    beta in (0, 2) and lam_bar in (0, 1) come from the layer input, one pair per KV head.
     """
 
     def __init__(self, config):
@@ -166,6 +194,10 @@ class FalconAttention(Attention):
     def set_layers(self, config):
         super().set_layers(config)
         self.gate_proj = nn.Linear(config.n_embd, 2 * config.n_kv_head)  # [beta logits, lam_bar logits]
+        kv_width = config.n_kv_head * self.head_dim
+        self.q_conv = nn.Conv1d(config.n_embd, config.n_embd, 4, padding=3, groups=config.n_embd)
+        self.k_conv = nn.Conv1d(kv_width, kv_width, 4, padding=3, groups=kv_width)
+        self.v_conv = nn.Conv1d(kv_width, kv_width, 4, padding=3, groups=kv_width)
 
     @torch.no_grad()
     def reset_falcon_parameters(self):
@@ -181,26 +213,60 @@ class FalconAttention(Attention):
     def forward(self, x, q=None, mask=None, x_k=None, x_v=None, kv_cache=None, layer_idx=None, step_ctx=None):
         if any(arg is not None for arg in (q, mask, x_k, x_v)):
             raise ValueError("Falcon attention supports self-attention only")
-        B, T, C = x.size()
-        q = self._project_query(x, B, T)
-        k, v = self._project_kv(x, B, T)
+    def _convolve_and_scan(self, raw_q, raw_k, raw_v, beta, lam_bar, *,
+                           state=None, real=None, history=None, shift, regression, chunk_size):
+        B, T, C = raw_q.shape
+        q, q_history = falcon_causal_conv(raw_q, self.q_conv, history=history[0] if history else None, real=real)
+        k, k_history = falcon_causal_conv(raw_k, self.k_conv, history=history[1] if history else None, real=real)
+        v, v_history = falcon_causal_conv(raw_v, self.v_conv, history=history[2] if history else None, real=real)
+        q = q.view(B, T, self.n_head, self.head_dim)
+        k = k.view(B, T, self.n_kv_head, self.head_dim)
+        v = v.view(B, T, self.n_kv_head, self.head_dim)
         q, k = self._apply_norm(q, k)
-        q, k, v = (t.transpose(1, 2) for t in (q, k, v))  # [B, heads, T, d]
+        q, k, v = (part.transpose(1, 2) for part in (q, k, v))
+        y, recurrent_state = falcon_scan(
+            q, k, v, beta, lam_bar, state=state, real=real,
+            shift=shift, regression=regression, chunk_size=chunk_size,
+        )
+        return y, recurrent_state, (q_history, k_history, v_history)
 
-        gates = self.gate_proj(x).float().transpose(1, 2)  # [B, 2 * n_kv_head, T]
+    def forward(self, x, q=None, mask=None, x_k=None, x_v=None, kv_cache=None, layer_idx=None, step_ctx=None):
+        if any(arg is not None for arg in (q, mask, x_k, x_v)):
+            raise ValueError("Falcon attention supports self-attention only")
+        B, T, C = x.size()
+        raw_q = self._project_query(x, B, T).flatten(2)
+        raw_k, raw_v = (part.flatten(2) for part in self._project_kv(x, B, T))
+        gates = self.gate_proj(x).float().transpose(1, 2)
         beta = 2 * torch.sigmoid(gates[:, : self.n_kv_head])
         lam_bar = torch.sigmoid(gates[:, self.n_kv_head :])
 
-        state = real = None
+        state = real = history = None
         if kv_cache is not None:
-            state = kv_cache.falcon_states.get(layer_idx)
+            cached = kv_cache.falcon_states.get(layer_idx)
+            state = cached[:3] if cached is not None else None
+            history = cached[3] if cached is not None else None
             real = step_ctx.step_mask
-        options = dict(shift=self.shift, regression=self.regression, chunk_size=self.chunk_size)
+            if history is None:
+                count = torch.zeros(B, dtype=torch.long, device=x.device)
+                width = self.n_kv_head * self.head_dim
+                history = tuple(
+                    (torch.zeros(B, 3, size, dtype=x.dtype, device=x.device), count)
+                    for size in (C, width, width)
+                )
+        options = dict(
+            state=state, real=real, history=history,
+            shift=self.shift, regression=self.regression, chunk_size=self.chunk_size,
+        )
         if self.checkpoint and kv_cache is None and torch.is_grad_enabled():
-            # Keep only the kernel inputs for backward; run the kernel again there.
-            y, state = checkpoint(falcon_scan, q, k, v, beta, lam_bar, use_reentrant=False, **options)
+            # Keep only the raw projections for backward; recompute convolutions and scan there.
+            y, recurrent_state, _ = checkpoint(
+                self._convolve_and_scan, raw_q, raw_k, raw_v, beta, lam_bar,
+                use_reentrant=False, **options
+            )
         else:
-            y, state = falcon_scan(q, k, v, beta, lam_bar, state=state, real=real, **options)
-        if kv_cache is not None:
-            kv_cache.falcon_states[layer_idx] = state
-        return self._project_output(y.to(v.dtype), B, T, C)
+            y, recurrent_state, conv_history = self._convolve_and_scan(
+                raw_q, raw_k, raw_v, beta, lam_bar, **options
+            )
+            if kv_cache is not None:
+                kv_cache.falcon_states[layer_idx] = (*recurrent_state, conv_history)
+        return self._project_output(y.to(raw_v.dtype), B, T, C)

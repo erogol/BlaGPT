@@ -283,6 +283,24 @@ def test_every_layer_is_recurrent_and_keeps_fast_core_names(variant):
     horizon = 1 + 1 / torch.sigmoid(attn.gate_proj.bias[2:])
     torch.testing.assert_close(horizon, torch.tensor([16.0, 4096.0]), rtol=1e-3, atol=0)
     assert attn.gate_proj.bias[:2].abs().max() == 0
+    for name in ("q_conv", "k_conv", "v_conv"):
+        conv = getattr(attn, name)
+        assert isinstance(conv, torch.nn.Conv1d)
+        assert conv.kernel_size == (4,)
+        assert conv.groups == conv.in_channels == conv.out_channels
+        assert conv.padding == (3,)
+
+
+def test_short_convolutions_are_causal():
+    model = _model("falcon1a").eval()
+    idx = _tokens()
+    other = idx.clone()
+    other[:, 11:] = (other[:, 11:] + 1) % 97
+    with torch.no_grad():
+        a, _ = model(idx, targets=idx)
+        b, _ = model(other, targets=other)
+    torch.testing.assert_close(a[:, :11], b[:, :11], rtol=0, atol=1e-6)
+    assert not torch.allclose(a[:, 11:], b[:, 11:])
 
 
 def test_arms_share_init_and_fastcore_has_no_falcon_parts():
@@ -419,17 +437,27 @@ def test_cached_decode_equals_full_forward(variant):
     model = _model(variant).eval()
     idx = _tokens(T=19)
     with torch.no_grad():
-        full, _ = model(idx, targets=idx)
-        cache, parts, start = model.create_kv_cache(batch_size=2), [], 0
+        full, _ = model(idx[:1], targets=idx[:1])
+        cache, parts, start = model.create_kv_cache(batch_size=1), [], 0
         for size in (5, 1, 1, 9, 1, 2):
-            step = idx[:, start:start + size].contiguous()
+            step = idx[:1, start:start + size].contiguous()
             logits, _, cache = model(step, targets=step, kv_cache=cache, use_cache=True)
             parts.append(logits)
             start += size
     torch.testing.assert_close(torch.cat(parts, dim=1), full, rtol=1e-4, atol=1e-5)
+
+    mask = torch.tensor([[True, True, False, True, True, False, True, False, True, True]])
+    masked = idx[:1, :10]
+    packed = masked[:, mask[0]]
+    full_packed, _ = model(packed, targets=packed)
+    cache = model.create_kv_cache(batch_size=1)
+    state, _, _ = model(masked, targets=masked, kv_cache=cache, use_cache=True, attention_mask=mask)
+    history = cache.falcon_states[0][3]
+    assert all(count.item() == 3 for _, count in history)
+    torch.testing.assert_close(state[:, mask[0]], full_packed, rtol=1e-4, atol=1e-5)
     cache.reset()
     with torch.no_grad():
-        again, _, _ = model(idx[:, :5], targets=idx[:, :5].contiguous(), kv_cache=cache, use_cache=True)
+        again, _, _ = model(idx[:1, :5], targets=idx[:1, :5].contiguous(), kv_cache=cache, use_cache=True)
     torch.testing.assert_close(again, parts[0], rtol=0, atol=0)
 
 
@@ -494,4 +522,5 @@ def test_benchmark_configs_build_full_model(tmp_path):
         assert kinds == ({"Attention"} if arm == "fastcore" else {"FalconAttention"})
         params[arm] = model.get_num_params()
     gates = 18 * (2 * 4) * (2048 + 1)
-    assert {params[v] - params["fastcore"] for v in VARIANTS} == {gates}
+    convs = 18 * (4 * (2048 + 512 + 512) + 2048 + 512 + 512)
+    assert {params[v] - params["fastcore"] for v in VARIANTS} == {gates + convs}

@@ -85,8 +85,8 @@ class KVCache:
             k: None for k in (lattice_keys or [])
         }
 
-        # T45 Falcon layers: layer_idx -> (fp32 state, last key, seen) instead of K/V
-        self.falcon_states: Dict[int, Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+        # T45 Falcon layers: layer_idx -> (state, last key, seen, convolution history) instead of K/V
+        self.falcon_states: Dict[int, Tuple[torch.Tensor, ...]] = {}
 
         # Engram rolling token window of last (ngram - 1) token IDs
         self.engram_ngram = int(engram_ngram)

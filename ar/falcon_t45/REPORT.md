@@ -130,6 +130,16 @@ python3 ../ar/falcon_t45/make_configs.py /nvme/t45_configs/run \
 Confirmation pairs: add `--seed 2027`. Log parsing and early stop on NaN: reuse
 `phase2_runner.py` from the T44 task folder.
 
+## PM convolution and cache completion, 2026-12-30
+
+The paper specifies short convolutions. The final implementation applies a depthwise causal kernel of size 4 plus SiLU to Q, K and V after projection and before QK RMSNorm. This follows the existing KDA implementation convention. The paper does not specify these hyperparameters. All four arms use them identically.
+
+Generation keeps a per-row three-token raw-projection history for each Q/K/V convolution. Padding is excluded from this history. The batch loop runs only for cached generation. Training checkpoints the convolutions and scan together to avoid storing their intermediates.
+
+The initial gate horizon was chosen before results: beta=1 and log-spaced horizons 16 to 4096 across the four KV heads. The paper does not publish these values. RoPE is disabled for the recurrent arms. Convolution plus gates add 571,536 parameters (about 0.05%); every recurrent arm has the same count.
+
+Final PM test gate: `OMP_NUM_THREADS=2 OMP_WAIT_POLICY=PASSIVE python3 -m pytest -q -p no:cacheprovider tests/test_t45_falcon.py tests/test_exclusive_self_attention.py` => 93 passed. `ruff check --select F821 bla_gpt/falcon.py tests/test_t45_falcon.py` => passed. The numerical, finite-difference, long-sequence, cache and generation tests cover the convolution changes.
+
 ## Limitations
 
 - Nothing ran on CUDA. The step time, MFU, peak VRAM and logit norm are unknown. `train_flex.py`
