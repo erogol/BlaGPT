@@ -104,6 +104,14 @@ class GPTConfig(Coqpit):
     use_softpick: bool = False  # use softpick instead of softmax in attention block - https://arxiv.org/html/2504.20966v1
     # when True model defaults to vanilla attention instead of flash attention
 
+    # T45 Falcon fast-weight memory (arXiv:2608.27763v1), used when attention is
+    # "delta_unshifted", "falcon1", "inner_unshifted" or "falcon1a" (see falcon.py).
+    # The chunk size changes memory and speed only, not the result.
+    falcon_chunk_size: int = 128
+    falcon_horizon_min: float = 16.0  # initial memory horizon (tokens), first KV head
+    falcon_horizon_max: float = 4096.0  # initial memory horizon (tokens), last KV head
+    falcon_checkpoint: bool = True  # recompute the Falcon kernel in backward to save VRAM
+
     # Multi-token attention parameters
     use_key_query_conv = (True,)
     query_kernel_size = (6,)
@@ -464,6 +472,9 @@ def get_attention(config, depth=None):
         return PoPEAttention(config)
     elif attn_type == "gated":
         return GatedAttention(config)
+    elif attn_type in ("delta_unshifted", "falcon1", "inner_unshifted", "falcon1a"):
+        from falcon import FalconAttention
+        return FalconAttention(config)
     elif attn_type == "DiffAttnv2":
         return MultiheadDiffAttnv2(config)
     raise ValueError(f"Unrecognized attention type {attn_type}")
@@ -1010,6 +1021,10 @@ class GPT(nn.Module):
                     torch.nn.init.normal_(
                         p, mean=0.0, std=(0.02 * depth_init_scale) * hyper_scale
                     )
+        # T45: Falcon gate init (zero weight, horizon bias) after the global init.
+        for block in self.transformer.h:
+            if hasattr(getattr(block, "attn", None), "reset_falcon_parameters"):
+                block.attn.reset_falcon_parameters()
         if _mbt_k > 0:
             # Paper App. A.8: output-layer init 0.02/sqrt(2L), after the global init.
             torch.nn.init.normal_(self.mbt_fuse_proj.weight, mean=0.0, std=0.02 / math.sqrt(2 * config.n_layer))

@@ -6,6 +6,7 @@ Preserves 100% mathematical fidelity across all BestConfig / Best1BConfig blocks
   - GOAT sink-prior first-real-token index tracking
   - Latent Lattice per-layer fp32 recurrent state r_t [B, d_r]
   - Engram rolling token window of the last (ngram - 1) token IDs [B, ngram - 1]
+  - Falcon per-layer fp32 fast-weight state (T45, falcon.py)
 """
 from __future__ import annotations
 
@@ -84,6 +85,9 @@ class KVCache:
             k: None for k in (lattice_keys or [])
         }
 
+        # T45 Falcon layers: layer_idx -> (fp32 state, last key, seen) instead of K/V
+        self.falcon_states: Dict[int, Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+
         # Engram rolling token window of last (ngram - 1) token IDs
         self.engram_ngram = int(engram_ngram)
         self.engram_pad_id = int(engram_pad_id)
@@ -151,6 +155,7 @@ class KVCache:
         self.sink_indices = None
         for k in self.lattice_states:
             self.lattice_states[k] = None
+        self.falcon_states.clear()
         if self.engram_window is not None:
             self.engram_window.fill_(self.engram_pad_id)
 
