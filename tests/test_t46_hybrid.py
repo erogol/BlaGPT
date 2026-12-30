@@ -136,7 +136,20 @@ def test_generate_cached_matches_uncached_for_hybrid():
 def _script(path):
     spec = importlib.util.spec_from_file_location("t46_" + path.stem, path)
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    if path.name == "t46_runner.py":
+        config_path = path.parent.parent / "make_configs.py"
+        configs = _script(config_path)
+        previous = sys.modules.get("make_configs")
+        sys.modules["make_configs"] = configs
+        try:
+            spec.loader.exec_module(module)
+        finally:
+            if previous is None:
+                sys.modules.pop("make_configs")
+            else:
+                sys.modules["make_configs"] = previous
+    else:
+        spec.loader.exec_module(module)
     return module
 
 
