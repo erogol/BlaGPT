@@ -9,7 +9,7 @@ https://github.com/huggingface/transformers/blob/main/src/transformers/models/gp
 
 import inspect
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import torch
 import torch.nn as nn
@@ -111,6 +111,9 @@ class GPTConfig(Coqpit):
     falcon_horizon_min: float = 16.0  # initial memory horizon (tokens), first KV head
     falcon_horizon_max: float = 4096.0  # initial memory horizon (tokens), last KV head
     falcon_checkpoint: bool = True  # recompute the Falcon kernel in backward to save VRAM
+    # T46: replace only these zero-based depths with the selected Falcon layer.
+    falcon_layers: list[int] = field(default_factory=list)
+    falcon_layer_variant: str = "falcon1"
 
     # Multi-token attention parameters
     use_key_query_conv = (True,)
@@ -322,6 +325,16 @@ class GPTConfig(Coqpit):
         return False
 
     def __post_init__(self):
+        from falcon import FALCON_VARIANTS
+
+        if self.falcon_layer_variant not in FALCON_VARIANTS:
+            raise ValueError(f"Unknown falcon_layer_variant: {self.falcon_layer_variant}")
+        if len(set(self.falcon_layers)) != len(self.falcon_layers):
+            raise ValueError("falcon_layers must not contain duplicates")
+        if any(isinstance(i, bool) or not isinstance(i, int) or not 0 <= i < self.n_layer
+               for i in self.falcon_layers):
+            raise ValueError(f"falcon_layers indexes must be integers in [0, {self.n_layer - 1}]")
+
         # check one of use_canon_layers or use_parallel_blocks or use_per_layer_token_emb is True or None is true
         if (
             self.use_canon_layers
@@ -435,6 +448,11 @@ class TokenformerConfig(GPTConfig):
 
 
 def get_attention(config, depth=None):
+    if (config.attention == "regular" and depth is not None
+            and depth in getattr(config, "falcon_layers", [])):
+        from falcon import FalconAttention
+        return FalconAttention(replace(config, attention=config.falcon_layer_variant))
+
     # Support layer-specific attention when interleaving is enabled
     attn_type = config.attention
     if depth is not None and config.use_kda_interleaving:
