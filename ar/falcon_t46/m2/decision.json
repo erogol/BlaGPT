@@ -1,0 +1,44 @@
+{
+  "versus_fastcore": {
+    "hybrid3": {
+      "gain_s1337": 0.0129999999999999,
+      "gain_s2027": 0.015149999999999997,
+      "candidate_s1337": true,
+      "verdict": "candidate worth adopting"
+    },
+    "hybrid6": {
+      "gain_s1337": 0.009800000000000031,
+      "gain_s2027": null,
+      "candidate_s1337": true,
+      "verdict": "candidate; not selected for confirmation"
+    }
+  },
+  "sensitivity": {
+    "seed 1337": {
+      "common_time_min": 37.141200000000005,
+      "common_step": 875,
+      "mean_bpb_at_time": {
+        "fastcore": 1.1242500605133319,
+        "hybrid3": 1.1290117697520043,
+        "hybrid6": 1.1333140136544542
+      },
+      "mean_bpb_at_step": {
+        "fastcore": 1.1308500000000001,
+        "hybrid3": 1.13315,
+        "hybrid6": 1.13255
+      }
+    },
+    "seed 2027": {
+      "common_time_min": 37.05158333333333,
+      "common_step": 875,
+      "mean_bpb_at_time": {
+        "fastcore": 1.1251,
+        "hybrid3": 1.1266556471592912
+      },
+      "mean_bpb_at_step": {
+        "fastcore": 1.1328,
+        "hybrid3": 1.13035
+      }
+    }
+  }
+}

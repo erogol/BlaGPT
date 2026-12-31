@@ -1,0 +1,9 @@
+{
+  "date": "2026-12-31",
+  "context": "cantina-iad1-nexus",
+  "namespace": "default",
+  "pod": "erogol-blagpt-falcon-t46",
+  "delete_result": "deleted",
+  "get_after_delete": "NotFound",
+  "other_pods_changed_by_this_mission": false
+}

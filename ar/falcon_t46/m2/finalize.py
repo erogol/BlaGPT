@@ -70,6 +70,12 @@ def decide(run: dict, confirm: dict) -> dict:
     ok = lambda d, a: d.get(a, {}).get("ok")
     mean = lambda d, a: d[a]["final_mean_bpb"]
     versus = {}
+    candidates = [
+        arm for arm in ARMS[1:]
+        if ok(run, arm) and ok(run, "fastcore")
+        and mean(run, "fastcore") - mean(run, arm) >= SIGNAL - EPS
+    ]
+    selected = min(candidates, key=lambda arm: mean(run, arm)) if candidates else None
     for arm in ARMS[1:]:
         if not (ok(run, arm) and ok(run, "fastcore")):
             versus[arm] = {"verdict": "missing run"}
@@ -79,7 +85,9 @@ def decide(run: dict, confirm: dict) -> dict:
         item = {"gain_s1337": gain, "gain_s2027": None, "candidate_s1337": candidate,
                 "verdict": "do not adopt"}
         if candidate:
-            if ok(confirm, arm) and ok(confirm, "fastcore"):
+            if arm != selected:
+                item["verdict"] = "candidate; not selected for confirmation"
+            elif ok(confirm, arm) and ok(confirm, "fastcore"):
                 again = mean(confirm, "fastcore") - mean(confirm, arm)
                 item["gain_s2027"] = again
                 clean = (run[arm]["nonfinite"] == 0 and confirm[arm]["nonfinite"] == 0

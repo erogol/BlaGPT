@@ -39,7 +39,7 @@ def check_hashes(results: Path, src: Path) -> list:
     for label, list_name, resolve in (
         ("pod", "pod.sha256", lambda n: local_path(results, n)),
         ("vast", "vast.sha256", lambda n: results / n),
-        ("source", "src.sha256", lambda n: src / n),
+        ("source", "src.sha256", lambda n: results / "source" / n),
     ):
         listed = read_list(results / list_name)
         bad = [n for n, d in listed.items() if not resolve(n).is_file() or sha(resolve(n)) != d]
@@ -51,27 +51,30 @@ def check_hashes(results: Path, src: Path) -> list:
 def check_runs(results: Path) -> list:
     errors = []
     summary = json.loads((results / "runs" / "summary.json").read_text())
-    for arm in ARMS:
-        text = (results / "trainer_logs" / f"t46_run_{arm}_s1337_0.txt").read_text()
-        vals = {int(m.group(1)): m for m in VAL_RE.finditer(text)}
-        steps = summary["steps"][arm]
-        record = summary["run"][arm]
-        last = vals.get(steps)
-        if last is None:
-            errors.append(f"{arm}: no validation at step {steps}")
-            continue
-        acc, fineweb = float(last.group(3)), float(last.group(4))
-        mean = 0.5 * (acc + fineweb)
-        if abs(mean - record["final_mean_bpb"]) > 1e-9:
-            errors.append(f"{arm}: log mean {mean} differs from summary {record['final_mean_bpb']}")
-        header = [line.strip() for line in text.splitlines() if re.match(r"\s*(Data mode|SLM )", line)]
-        step1 = STEP1_RE.search(text)
-        pure_min = (float(last.group(5)) + 10 * float(last.group(6))) / 60000.0
-        print(
-            f"{arm}: step {steps}, acc {acc:.4f}, fineweb {fineweb:.4f}, mean {mean:.5f}, "
-            f"train_time+warm {pure_min:.2f} min, val points {len(vals)}, "
-            f"step1 loss {step1.group(1) if step1 else '?'}, step0 acc bpb {vals[0].group(3)}, data {header}"
-        )
+    for phase, seed in (("probe", 1337), ("run", 1337), ("confirm", 2027)):
+        for arm in ARMS:
+            if arm not in summary[phase]:
+                continue
+            text = (results / "trainer_logs" / f"t46_{phase}_{arm}_s{seed}_0.txt").read_text()
+            vals = {int(m.group(1)): m for m in VAL_RE.finditer(text)}
+            record = summary[phase][arm]
+            steps = record["steps_target"]
+            last = vals.get(steps)
+            if last is None:
+                errors.append(f"{phase}/{arm}: no validation at step {steps}")
+                continue
+            acc, fineweb = float(last.group(3)), float(last.group(4))
+            mean = 0.5 * (acc + fineweb)
+            if abs(mean - record["final_mean_bpb"]) > 1e-9:
+                errors.append(f"{phase}/{arm}: log mean {mean} differs from summary {record['final_mean_bpb']}")
+            header = [line.strip() for line in text.splitlines() if re.match(r"\s*(Data mode|SLM )", line)]
+            step1 = STEP1_RE.search(text)
+            pure_min = (float(last.group(5)) + 10 * float(last.group(6))) / 60000.0
+            print(
+                f"{phase}/{arm}: step {steps}, acc {acc:.4f}, fineweb {fineweb:.4f}, mean {mean:.5f}, "
+                f"train_time+warm {pure_min:.2f} min, val points {len(vals)}, "
+                f"step1 loss {step1.group(1) if step1 else '?'}, step0 acc bpb {vals[0].group(3)}, data {header}"
+            )
     return errors
 
 

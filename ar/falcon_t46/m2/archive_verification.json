@@ -1,0 +1,21 @@
+{
+  "date": "2026-12-31",
+  "raw_copy_checks": {
+    "pod_files": 30,
+    "pod_hash_mismatches": 0,
+    "vast_files": 29,
+    "vast_hash_mismatches": 0,
+    "source_files": 2,
+    "source_hash_mismatches": 0
+  },
+  "final_manifest": {
+    "local_files_checked": 38,
+    "local_hash_mismatches": 0,
+    "vast_files_checked": 38,
+    "vast_hash_mismatches": 0,
+    "vast_sha256sum_result": "SHA mismatches: none"
+  },
+  "local_path": "/root/.keche/files/falcon_t46/results",
+  "vast_path": "/data/tts/erogol/blagpt-atlantic-1b/t46",
+  "checkpoints_retained": 0
+}
