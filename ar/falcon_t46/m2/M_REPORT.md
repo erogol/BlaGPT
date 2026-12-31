@@ -2,7 +2,9 @@
 
 Date: 2026-12-31. Mission: `b214001f61db`.
 
-## Verdict
+> **PM correction (2026-12-31): verdict withdrawn. Do not adopt.** `fastcore` trained only 37.14 min because the probe step time included warm-up. The full-time T45 `fastcore` (same config and seed, 1.10935) beats `hybrid3` by 0.0119 and `hybrid6` by 0.0151. See `PM_VERDICT.md`.
+
+## Verdict (mission, withdrawn)
 
 **`hybrid3` is a candidate worth adopting.** It uses Falcon-1 at layers 3, 9 and 15.
 
